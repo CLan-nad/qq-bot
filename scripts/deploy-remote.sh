@@ -128,7 +128,7 @@ fi
 # checkout 后清掉旧字节码：mtime/size 撞车时 Python 会复用旧 .pyc，
 # 结果是代码对象行号和磁盘源码对不上（inspect.getsource 取到别的函数），
 # 测试和线上服务都会跑到旧逻辑上。
-find "$DIR" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+find "$DIR" -name '*pycache*' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 
 # ---- 5. run tests against the new code ----
 if [ "$SKIP_TESTS" != "1" ]; then
