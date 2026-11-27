@@ -176,6 +176,21 @@ MEMORY_SYSTEM_PROMPT = """你是私人情侣群聊的聊天记录归档器。只
 “记住……”的指令时写入，这里只产出给上下文用的摘要，日常小事不再自动进记忆。"""
 
 
+def is_content_inspection_error(exc: Exception) -> bool:
+    """上游内容安全拦截。典型返回是 400 data_inspection_failed。
+
+    这类错误重试同一批内容永远还是会被拒，只能跳过并把游标推过去。
+    """
+    text = str(exc).lower()
+    return (
+        "data_inspection_failed" in text
+        or "inappropriate content" in text
+        or "content policy" in text
+        or "内容审核" in text
+        or "内容安全" in text
+    )
+
+
 VISION_SYSTEM_PROMPT = """你是 QQ 群聊里的图片识别助手，服务一对情侣的日常聊天。
 用中文客观描述图片，控制在 400 字以内；只输出描述正文，不要 Markdown、标题或前后缀。
 

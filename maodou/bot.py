@@ -38,7 +38,12 @@ from .images import (
     normalize_face_tags,
     to_data_url,
 )
-from .llm import ACTION_REPLY_ADDENDUM, STRUCTURED_DATA_REPLY_ADDENDUM, MaodouLLM
+from .llm import (
+    ACTION_REPLY_ADDENDUM,
+    STRUCTURED_DATA_REPLY_ADDENDUM,
+    MaodouLLM,
+    is_content_inspection_error,
+)
 from .ocr import (
     compose_image_note,
     description_mentions_text,
@@ -1539,12 +1544,17 @@ class MaodouClient(botpy.Client):
 
         这里**不**自动生产长期记忆：用户要求「只有我明确说记住 xx 才记」，
         长期记忆一律由 memory_remember（群里 @ 我下指令）写入，后台只出摘要。
+
+        失败不能原地重试：上游内容安全拒掉整批时，原样重试只会每 5 分钟卡在
+        同一批、游标永不前进。这里把该批记成「跳过」并推进游标，后面的批次继续走。
         """
+        batch_size = max(int(self.settings.memory_batch_messages), 1)
         async with self._memory_lock:
             for group_openid in self.store.groups():
                 batch = self.store.pending_memory_batch(
                     group_openid,
-                    min_messages=self.settings.memory_batch_messages,
+                    min_messages=batch_size,
+                    limit=batch_size,
                 )
                 if batch is None:
                     continue
@@ -1554,9 +1564,41 @@ class MaodouClient(botpy.Client):
                     self.settings.max_context_chars,
                     self.store.speaker_labels(group_openid),
                 )
-                result = await self.llm.process_memory_batch(message_context)
+                try:
+                    result = await self.llm.process_memory_batch(message_context)
+                except Exception as exc:
+                    if not is_content_inspection_error(exc):
+                        raise
+                    self.store.skip_memory_batch(
+                        group_openid=group_openid,
+                        start_row_id=batch.start_row_id,
+                        end_row_id=batch.end_row_id,
+                        reason="content_inspection",
+                    )
+                    logger.warning(
+                        "summary batch rejected by content inspection, skipped:"
+                        " group=%s rows=%s-%s messages=%s",
+                        group_openid,
+                        batch.start_row_id,
+                        batch.end_row_id,
+                        len(batch.messages),
+                    )
+                    continue
+
                 summary = str(result.get("summary") or "").strip()
                 if not summary:
+                    self.store.skip_memory_batch(
+                        group_openid=group_openid,
+                        start_row_id=batch.start_row_id,
+                        end_row_id=batch.end_row_id,
+                        reason="empty_summary",
+                    )
+                    logger.warning(
+                        "summary batch came back empty, skipped: group=%s rows=%s-%s",
+                        group_openid,
+                        batch.start_row_id,
+                        batch.end_row_id,
+                    )
                     continue
                 summary = clip_summary(summary)
 

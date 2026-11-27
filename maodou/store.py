@@ -287,6 +287,15 @@ class ChatStore:
                     UNIQUE(group_openid, start_row_id, end_row_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS summary_skips (
+                    group_openid TEXT NOT NULL,
+                    start_row_id INTEGER NOT NULL,
+                    end_row_id INTEGER NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (group_openid, start_row_id, end_row_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS image_descriptions (
                     digest TEXT PRIMARY KEY,
                     description TEXT NOT NULL,
@@ -1842,6 +1851,22 @@ class ChatStore:
         ).fetchall()
         return [row["group_openid"] for row in rows]
 
+    def _summary_cursor(self, group_openid: str) -> int:
+        """已归档到哪里：摘要和「跳过」取更靠后的那个 end_row_id。"""
+        row = self._conn.execute(
+            """
+            SELECT COALESCE(MAX(last_row_id), 0) AS last_row_id FROM (
+                SELECT MAX(end_row_id) AS last_row_id
+                FROM conversation_summaries WHERE group_openid = ?
+                UNION ALL
+                SELECT MAX(end_row_id) AS last_row_id
+                FROM summary_skips WHERE group_openid = ?
+            )
+            """,
+            (group_openid, group_openid),
+        ).fetchone()
+        return int(row["last_row_id"] or 0)
+
     def pending_memory_batch(
         self,
         group_openid: str,
@@ -1849,11 +1874,7 @@ class ChatStore:
         min_messages: int,
         limit: int = 200,
     ) -> MemoryBatch | None:
-        row = self._conn.execute(
-            "SELECT COALESCE(MAX(end_row_id), 0) AS last_row_id FROM conversation_summaries WHERE group_openid = ?",
-            (group_openid,),
-        ).fetchone()
-        start_row_id = int(row["last_row_id"] or 0) + 1
+        start_row_id = self._summary_cursor(group_openid) + 1
         rows = self._conn.execute(
             """
             SELECT row_id, username, member_openid, role, content, timestamp, source
@@ -1879,10 +1900,30 @@ class ChatStore:
             for row in rows
         ]
         return MemoryBatch(
-            start_row_id=start_row_id,
-            end_row_id=start_row_id + len(rows) - 1,
+            start_row_id=int(rows[0]["row_id"] or start_row_id),
+            # row_id 是全局自增，多群之间有空档，只能取这批最后一条的真实值。
+            end_row_id=int(rows[-1]["row_id"] or 0),
             messages=messages,
         )
+
+    def skip_memory_batch(
+        self,
+        *,
+        group_openid: str,
+        start_row_id: int,
+        end_row_id: int,
+        reason: str = "",
+    ) -> None:
+        """放弃这一批摘要，但把游标推过去，避免同一批被无限重试。"""
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO summary_skips (
+                    group_openid, start_row_id, end_row_id, reason
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (group_openid, start_row_id, end_row_id, reason[:200]),
+            )
 
     def save_memory_batch(
         self,
