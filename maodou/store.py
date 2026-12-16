@@ -124,6 +124,73 @@ class MemoryBatch:
     messages: list[StoredMessage]
 
 
+@dataclass(frozen=True)
+class WorkspaceJob:
+    """一个在隔离工作区里运行过的后台命令（也是它的事后审计记录）。"""
+
+    id: int
+    group_openid: str
+    requester_openid: str
+    requester_name: str
+    title: str
+    command: str
+    status: str
+    exit_code: int | None
+    output: str
+    error: str
+    timeout_seconds: int
+    schedule_id: int | None
+    notified: bool
+    created_at: str
+    started_at: str | None
+    finished_at: str | None
+    reload_after: bool = False
+
+
+@dataclass(frozen=True)
+class ScheduledJob:
+    """到点在工作区里执行固定命令的定时作业，和“定时发一句话”的任务是两回事。"""
+
+    id: int
+    group_openid: str
+    title: str
+    command: str
+    schedule_type: str
+    next_run_at: str
+    timezone: str
+    time_of_day: str | None
+    weekday: int | None
+    month: int | None
+    day: int | None
+    leap_month: bool
+    status: str
+    timeout_seconds: int
+    created_by_openid: str
+    created_by_name: str
+    last_run_at: str | None
+    last_job_id: int | None
+    failure_count: int
+    created_at: str
+    updated_at: str
+    offset_days: int = 0
+    reload_after: bool = False
+
+
+@dataclass(frozen=True)
+class WorkspaceAudit:
+    """一次工作区文件/命令操作。写操作和拒绝都会留痕，方便回查谁让机器人做了什么。"""
+
+    id: int
+    group_openid: str
+    requester_openid: str
+    requester_name: str
+    action: str
+    detail: str
+    status: str
+    exit_code: int | None
+    created_at: str
+
+
 # 任务表只有一份建表文本：_init_schema 建新库用，_rebuild_tasks_table 升级老库用，
 # 两处共用同一个常量，避免线上 schema 和迁移后的 schema 不一致。
 _SCHEDULED_TASKS_SCHEMA = """
@@ -182,6 +249,8 @@ _ADDITIVE_COLUMNS = {
         ("offset_days", "INTEGER NOT NULL DEFAULT 0"),
         ("linked_task_id", "INTEGER"),
     ),
+    "workspace_jobs": (("reload_after", "INTEGER NOT NULL DEFAULT 0"),),
+    "scheduled_jobs": (("reload_after", "INTEGER NOT NULL DEFAULT 0"),),
 }
 
 # 记忆卡固定取这些列；SELECT 列表必须和 _card_from_row 配套
@@ -388,6 +457,74 @@ class ChatStore:
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (group_openid, name)
                 );
+
+                -- 通用工作区：后台命令、定时命令和操作审计。三张表只增不改，
+                -- 老库启动时由 CREATE TABLE IF NOT EXISTS 自动补上。
+                CREATE TABLE IF NOT EXISTS workspace_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    group_openid TEXT NOT NULL,
+                    requester_openid TEXT NOT NULL DEFAULT '',
+                    requester_name TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    command TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    exit_code INTEGER,
+                    output TEXT NOT NULL DEFAULT '',
+                    error TEXT NOT NULL DEFAULT '',
+                    timeout_seconds INTEGER NOT NULL DEFAULT 1800,
+                    schedule_id INTEGER,
+                    notified INTEGER NOT NULL DEFAULT 0,
+                    reload_after INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    started_at TEXT,
+                    finished_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_workspace_jobs_group
+                    ON workspace_jobs(group_openid, id DESC);
+
+                CREATE TABLE IF NOT EXISTS scheduled_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    group_openid TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    command TEXT NOT NULL,
+                    schedule_type TEXT NOT NULL,
+                    next_run_at TEXT NOT NULL,
+                    timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+                    time_of_day TEXT,
+                    weekday INTEGER,
+                    month INTEGER,
+                    day INTEGER,
+                    leap_month INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    timeout_seconds INTEGER NOT NULL DEFAULT 1800,
+                    created_by_openid TEXT NOT NULL DEFAULT '',
+                    created_by_name TEXT NOT NULL DEFAULT '',
+                    last_run_at TEXT,
+                    last_job_id INTEGER,
+                    failure_count INTEGER NOT NULL DEFAULT 0,
+                    reload_after INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due
+                    ON scheduled_jobs(status, next_run_at);
+
+                CREATE TABLE IF NOT EXISTS workspace_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    group_openid TEXT NOT NULL,
+                    requester_openid TEXT NOT NULL DEFAULT '',
+                    requester_name TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    exit_code INTEGER,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_workspace_audit_group
+                    ON workspace_audit(group_openid, id DESC);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                     content,
@@ -2524,6 +2661,444 @@ class ChatStore:
             for row in rows
         ]
 
+    # ---------- 通用工作区：后台命令 / 定时命令 / 审计 ----------
+
+    @staticmethod
+    def _workspace_job_from_row(row: sqlite3.Row) -> WorkspaceJob:
+        return WorkspaceJob(
+            id=int(row["id"]),
+            group_openid=str(row["group_openid"]),
+            requester_openid=str(row["requester_openid"] or ""),
+            requester_name=str(row["requester_name"] or ""),
+            title=str(row["title"] or ""),
+            command=str(row["command"] or ""),
+            status=str(row["status"] or "queued"),
+            exit_code=(
+                int(row["exit_code"]) if row["exit_code"] is not None else None
+            ),
+            output=str(row["output"] or ""),
+            error=str(row["error"] or ""),
+            timeout_seconds=int(row["timeout_seconds"] or 0),
+            schedule_id=(
+                int(row["schedule_id"]) if row["schedule_id"] is not None else None
+            ),
+            notified=bool(row["notified"]),
+            created_at=str(row["created_at"] or ""),
+            started_at=str(row["started_at"]) if row["started_at"] else None,
+            finished_at=str(row["finished_at"]) if row["finished_at"] else None,
+            reload_after=bool(row["reload_after"]),
+        )
+
+    def create_workspace_job(
+        self,
+        *,
+        group_openid: str,
+        command: str,
+        requester_openid: str = "",
+        requester_name: str = "",
+        title: str = "",
+        timeout_seconds: int = 1800,
+        schedule_id: int | None = None,
+        reload_after: bool = False,
+        status: str = "queued",
+        created_at: str | None = None,
+    ) -> WorkspaceJob:
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO workspace_jobs (
+                    group_openid, requester_openid, requester_name, title, command,
+                    status, timeout_seconds, schedule_id, reload_after, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+                """,
+                (
+                    group_openid,
+                    requester_openid,
+                    requester_name,
+                    title,
+                    command,
+                    status,
+                    int(timeout_seconds),
+                    schedule_id,
+                    1 if reload_after else 0,
+                    created_at,
+                ),
+            )
+            job_id = int(cursor.lastrowid)
+        job = self.get_workspace_job(job_id)
+        assert job is not None
+        return job
+
+    def get_workspace_job(self, job_id: int) -> WorkspaceJob | None:
+        row = self._conn.execute(
+            "SELECT * FROM workspace_jobs WHERE id = ?", (int(job_id),)
+        ).fetchone()
+        return self._workspace_job_from_row(row) if row else None
+
+    def mark_workspace_job_running(self, job_id: int, started_at: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE workspace_jobs
+                SET status = 'running', started_at = ?
+                WHERE id = ?
+                """,
+                (started_at, int(job_id)),
+            )
+
+    def finish_workspace_job(
+        self,
+        *,
+        job_id: int,
+        status: str,
+        exit_code: int | None,
+        output: str,
+        error: str,
+        finished_at: str,
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE workspace_jobs
+                SET status = ?, exit_code = ?, output = ?, error = ?, finished_at = ?
+                WHERE id = ?
+                """,
+                (
+                    status,
+                    exit_code,
+                    output,
+                    error[:1000],
+                    finished_at,
+                    int(job_id),
+                ),
+            )
+
+    def mark_workspace_job_notified(self, job_id: int) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE workspace_jobs SET notified = 1 WHERE id = ?",
+                (int(job_id),),
+            )
+
+    def recent_workspace_jobs(
+        self, group_openid: str, limit: int = 10
+    ) -> list[WorkspaceJob]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM workspace_jobs
+            WHERE group_openid = ?
+            ORDER BY id DESC LIMIT ?
+            """,
+            (group_openid, max(1, int(limit))),
+        ).fetchall()
+        return [self._workspace_job_from_row(row) for row in rows]
+
+    def active_workspace_job_count(self, group_openid: str | None = None) -> int:
+        if group_openid is None:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS count FROM workspace_jobs WHERE status IN ('queued', 'running')"
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS count FROM workspace_jobs
+                WHERE group_openid = ? AND status IN ('queued', 'running')
+                """,
+                (group_openid,),
+            ).fetchone()
+        return int(row["count"] or 0)
+
+    def unnotified_finished_workspace_jobs(self, limit: int = 10) -> list[WorkspaceJob]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM workspace_jobs
+            WHERE status NOT IN ('queued', 'running') AND notified = 0
+            ORDER BY id LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [self._workspace_job_from_row(row) for row in rows]
+
+    def mark_interrupted_workspace_jobs(self, finished_at: str) -> int:
+        """机器人重启后，上一进程里没跑完的作业不可能还在管理，统一标成中断。"""
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                UPDATE workspace_jobs
+                SET status = 'interrupted',
+                    error = '机器人进程重启，作业状态丢失',
+                    finished_at = ?
+                WHERE status IN ('queued', 'running')
+                """,
+                (finished_at,),
+            )
+        return int(cursor.rowcount or 0)
+
+    @staticmethod
+    def _scheduled_job_from_row(row: sqlite3.Row) -> ScheduledJob:
+        return ScheduledJob(
+            id=int(row["id"]),
+            group_openid=str(row["group_openid"]),
+            title=str(row["title"] or ""),
+            command=str(row["command"] or ""),
+            schedule_type=str(row["schedule_type"]),
+            next_run_at=str(row["next_run_at"]),
+            timezone=str(row["timezone"] or "Asia/Shanghai"),
+            time_of_day=str(row["time_of_day"]) if row["time_of_day"] else None,
+            weekday=int(row["weekday"]) if row["weekday"] is not None else None,
+            month=int(row["month"]) if row["month"] is not None else None,
+            day=int(row["day"]) if row["day"] is not None else None,
+            leap_month=bool(row["leap_month"]),
+            status=str(row["status"] or "active"),
+            timeout_seconds=int(row["timeout_seconds"] or 0),
+            created_by_openid=str(row["created_by_openid"] or ""),
+            created_by_name=str(row["created_by_name"] or ""),
+            last_run_at=str(row["last_run_at"]) if row["last_run_at"] else None,
+            last_job_id=int(row["last_job_id"]) if row["last_job_id"] is not None else None,
+            failure_count=int(row["failure_count"] or 0),
+            created_at=str(row["created_at"] or ""),
+            updated_at=str(row["updated_at"] or ""),
+            reload_after=bool(row["reload_after"]),
+        )
+
+    def create_scheduled_job(
+        self,
+        *,
+        group_openid: str,
+        title: str,
+        command: str,
+        schedule_type: str,
+        next_run_at: str,
+        timezone: str,
+        time_of_day: str | None,
+        weekday: int | None,
+        month: int | None,
+        day: int | None,
+        leap_month: bool,
+        timeout_seconds: int,
+        created_by_openid: str,
+        created_by_name: str,
+        reload_after: bool = False,
+    ) -> ScheduledJob:
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO scheduled_jobs (
+                    group_openid, title, command, schedule_type, next_run_at,
+                    timezone, time_of_day, weekday, month, day, leap_month,
+                    timeout_seconds, created_by_openid, created_by_name, reload_after
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    group_openid,
+                    title,
+                    command,
+                    schedule_type,
+                    next_run_at,
+                    timezone,
+                    time_of_day,
+                    weekday,
+                    month,
+                    day,
+                    1 if leap_month else 0,
+                    int(timeout_seconds),
+                    created_by_openid,
+                    created_by_name,
+                    1 if reload_after else 0,
+                ),
+            )
+            job_id = int(cursor.lastrowid)
+        job = self.get_scheduled_job(group_openid, job_id)
+        assert job is not None
+        return job
+
+    def get_scheduled_job(
+        self, group_openid: str, schedule_id: int
+    ) -> ScheduledJob | None:
+        row = self._conn.execute(
+            "SELECT * FROM scheduled_jobs WHERE group_openid = ? AND id = ?",
+            (group_openid, int(schedule_id)),
+        ).fetchone()
+        return self._scheduled_job_from_row(row) if row else None
+
+    def scheduled_jobs(self, group_openid: str) -> list[ScheduledJob]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM scheduled_jobs
+            WHERE group_openid = ? AND status IN ('active', 'paused')
+            ORDER BY next_run_at, id
+            """,
+            (group_openid,),
+        ).fetchall()
+        return [self._scheduled_job_from_row(row) for row in rows]
+
+    def active_scheduled_job_count(self, group_openid: str) -> int:
+        row = self._conn.execute(
+            """
+            SELECT COUNT(*) AS count FROM scheduled_jobs
+            WHERE group_openid = ? AND status IN ('active', 'paused')
+            """,
+            (group_openid,),
+        ).fetchone()
+        return int(row["count"] or 0)
+
+    def set_scheduled_job_status(
+        self, group_openid: str, schedule_id: int, status: str
+    ) -> bool:
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                UPDATE scheduled_jobs
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE group_openid = ? AND id = ?
+                """,
+                (status, group_openid, int(schedule_id)),
+            )
+        return cursor.rowcount == 1
+
+    def set_scheduled_job_next_run(
+        self, group_openid: str, schedule_id: int, next_run_at: str
+    ) -> bool:
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                UPDATE scheduled_jobs
+                SET next_run_at = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE group_openid = ? AND id = ?
+                """,
+                (next_run_at, group_openid, int(schedule_id)),
+            )
+        return cursor.rowcount == 1
+
+    def due_scheduled_jobs(self, now_iso: str) -> list[ScheduledJob]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM scheduled_jobs
+            WHERE status = 'active' AND next_run_at <= ?
+            ORDER BY next_run_at, id
+            """,
+            (now_iso,),
+        ).fetchall()
+        return [self._scheduled_job_from_row(row) for row in rows]
+
+    def complete_scheduled_job_run(
+        self,
+        *,
+        group_openid: str,
+        schedule_id: int,
+        success: bool,
+        now_iso: str,
+        next_run_at: str | None,
+        finish: bool,
+        last_job_id: int | None = None,
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE scheduled_jobs
+                SET status = CASE WHEN ? THEN 'done' ELSE status END,
+                    last_run_at = CASE WHEN ? THEN ? ELSE last_run_at END,
+                    last_job_id = COALESCE(?, last_job_id),
+                    failure_count = failure_count + ?,
+                    next_run_at = COALESCE(?, next_run_at),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE group_openid = ? AND id = ?
+                """,
+                (
+                    1 if finish else 0,
+                    1 if success else 0,
+                    now_iso,
+                    last_job_id,
+                    0 if success else 1,
+                    next_run_at,
+                    group_openid,
+                    int(schedule_id),
+                ),
+            )
+
+    def record_workspace_audit(
+        self,
+        *,
+        group_openid: str,
+        requester_openid: str = "",
+        requester_name: str = "",
+        action: str,
+        detail: str = "",
+        status: str = "",
+        exit_code: int | None = None,
+    ) -> WorkspaceAudit:
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO workspace_audit (
+                    group_openid, requester_openid, requester_name, action,
+                    detail, status, exit_code
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    group_openid,
+                    requester_openid,
+                    requester_name,
+                    action,
+                    detail[:2000],
+                    status[:200],
+                    exit_code,
+                ),
+            )
+            audit_id = int(cursor.lastrowid)
+            # 审计不是聊天记录，保留最近 2000 条足够回查，也不让库无限变大。
+            self._conn.execute(
+                """
+                DELETE FROM workspace_audit
+                WHERE group_openid = ? AND id NOT IN (
+                    SELECT id FROM workspace_audit
+                    WHERE group_openid = ? ORDER BY id DESC LIMIT 2000
+                )
+                """,
+                (group_openid, group_openid),
+            )
+        row = self._conn.execute(
+            "SELECT * FROM workspace_audit WHERE id = ?", (audit_id,)
+        ).fetchone()
+        assert row is not None
+        return WorkspaceAudit(
+            id=int(row["id"]),
+            group_openid=str(row["group_openid"]),
+            requester_openid=str(row["requester_openid"] or ""),
+            requester_name=str(row["requester_name"] or ""),
+            action=str(row["action"]),
+            detail=str(row["detail"] or ""),
+            status=str(row["status"] or ""),
+            exit_code=int(row["exit_code"]) if row["exit_code"] is not None else None,
+            created_at=str(row["created_at"] or ""),
+        )
+
+    def recent_workspace_audits(
+        self, group_openid: str, limit: int = 20
+    ) -> list[WorkspaceAudit]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM workspace_audit
+            WHERE group_openid = ? ORDER BY id DESC LIMIT ?
+            """,
+            (group_openid, max(1, int(limit))),
+        ).fetchall()
+        return [
+            WorkspaceAudit(
+                id=int(row["id"]),
+                group_openid=str(row["group_openid"]),
+                requester_openid=str(row["requester_openid"] or ""),
+                requester_name=str(row["requester_name"] or ""),
+                action=str(row["action"]),
+                detail=str(row["detail"] or ""),
+                status=str(row["status"] or ""),
+                exit_code=(
+                    int(row["exit_code"]) if row["exit_code"] is not None else None
+                ),
+                created_at=str(row["created_at"] or ""),
+            )
+            for row in rows
+        ]
+
     def close(self) -> None:
         self._conn.close()
-

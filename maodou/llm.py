@@ -106,7 +106,7 @@ INTENT_SYSTEM_PROMPT = """你是小毛豆的意图解析器。你只输出一个
 - address_set: 定下、取消或查看“我该怎么称呼某个人”
 - bot_pref: 查看或修改这个群的偏好设置（要不要主动关心、多久一次等）
 - social_control: 让你暂时安静/闭嘴/别插话、恢复说话，或查询你现在的社交状态
-- agent_run: 调用本地工具完成查询。可用工具：联网搜索(web_search)、打开网页(web_fetch)、读文档(document_read)、跑只读命令(shell_run)、算数学(math_eval)、查节日(calendar_query)、统计消息量(message_stats)、搜索聊天记录和记忆(memory_search)
+- agent_run: 调用本地工具完成任务。可用工具：联网搜索(web_search)、打开网页(web_fetch)、读文档(document_read)、跑只读命令(shell_run)、算数学(math_eval)、查节日(calendar_query)、统计消息量(message_stats)、搜索聊天记录和记忆(memory_search)、读写本群持久工作区文件(workspace_*)、在工作区执行命令(workspace_run / job_*)、定时执行命令(schedule_job)
 - voice_chat: 用户明确要求小毛豆发语音、用语音说、发语音晚安或语音哄人
 - chat: 普通聊天、总结、开话题、润色等
 
@@ -158,7 +158,8 @@ social_control 输出 op（quiet/available/show）、minutes、scope、reply、r
 判断“闭嘴”是玩笑、撒娇还是真要求，按当时语气来；不要把它当成永久设置，也不要说内部实现。
 person 优先使用明确显示名；用户说“我”时指当前触发者，说“她/他/对象/另一半”时指另一位成员。
 agent_run 输出 mode（fast 或 deep）、query（要做什么事，自然语言描述）。
-fast 适合简单查询（联网搜一下、查个节日、统计消息量等），最多 3 步工具调用；deep 适合复杂多步任务（如生成周报），最多 8 步。
+fast 适合简单查询（联网搜一下、查个节日、统计消息量等），最多 3 次工具调用；deep 适合复杂多步任务（如生成周报、写脚本并运行、管理文件或后台作业），最多 12 次工具调用。
+用户要求运行命令、读写/整理工作区文件、启动或取消后台任务、定时执行命令或脚本（例如每周自动换一批表情包）时，选 agent_run，不要归到 task_create。task_create 只用于定时发提醒文本或让模型生成一段话。
 agent_run 内部自动调用工具，你只需给 query。
 只有用户明确要求“发语音 / 用语音说 / 语音晚安 / 语音哄我”时才选 voice_chat；
 普通聊天即使由聊天模型生成，也不要自动改成语音，仍然选 chat。

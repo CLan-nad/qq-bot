@@ -106,6 +106,20 @@ class Settings:
     ocr_enabled: bool = True
     ocr_max_chars: int = 1200
     ocr_timeout_seconds: float = 30.0
+    # 通用工作区能力：文件读写、隔离命令、后台作业和定时命令。
+    # 写入/执行工具受 workspace_mode 和 workspace_allowed_openids 约束。
+    workspace_enabled: bool = True
+    workspace_root: str = "data/workspace"
+    workspace_mode: str = "write"
+    workspace_exec_user: str = ""
+    workspace_allowed_openids: frozenset[str] = frozenset()
+    workspace_command_timeout_seconds: int = 30
+    workspace_job_timeout_seconds: int = 1800
+    workspace_max_jobs: int = 2
+    workspace_max_read_chars: int = 12000
+    workspace_max_write_chars: int = 200000
+    workspace_max_log_chars: int = 50000
+    workspace_max_schedules: int = 20
 
 
 def load_settings() -> Settings:
@@ -133,6 +147,19 @@ def load_settings() -> Settings:
     presence_active_default_minutes = max(
         1, int(os.getenv("MAODOU_PRESENCE_ACTIVE_DEFAULT_MINUTES", "10"))
     )
+    workspace_mode = os.getenv("MAODOU_WORKSPACE_MODE", "write").strip().lower()
+    if workspace_mode not in {"readonly", "write"}:
+        workspace_mode = "readonly"
+    raw_workspace_operators = os.getenv("MAODOU_WORKSPACE_ALLOWED_OPENIDS", "")
+    workspace_allowed_openids = frozenset(
+        item.strip() for item in raw_workspace_operators.split(",") if item.strip()
+    )
+    if os.name == "posix":
+        default_workspace_root = "/var/lib/maodou-workspace"
+        default_workspace_user = "maodou-workspace"
+    else:
+        default_workspace_root = "data/workspace"
+        default_workspace_user = ""
 
     return Settings(
         qq_app_id=os.environ["QQ_APP_ID"],
@@ -281,5 +308,32 @@ def load_settings() -> Settings:
         shell_timeout_seconds=int(os.getenv("MAODOU_SHELL_TIMEOUT_SECONDS", "10")),
         shell_max_output_chars=int(os.getenv("MAODOU_SHELL_MAX_OUTPUT_CHARS", "50000")),
         document_max_chars=int(os.getenv("MAODOU_DOCUMENT_MAX_CHARS", "24000")),
+        workspace_enabled=os.getenv("MAODOU_WORKSPACE_ENABLED", "1").strip().lower()
+        not in {"0", "false", "no", "off"},
+        workspace_root=os.getenv("MAODOU_WORKSPACE_ROOT", default_workspace_root).strip()
+        or default_workspace_root,
+        workspace_mode=workspace_mode,
+        workspace_exec_user=os.getenv(
+            "MAODOU_WORKSPACE_EXEC_USER", default_workspace_user
+        ).strip(),
+        workspace_allowed_openids=workspace_allowed_openids,
+        workspace_command_timeout_seconds=max(
+            1, int(os.getenv("MAODOU_WORKSPACE_COMMAND_TIMEOUT_SECONDS", "30"))
+        ),
+        workspace_job_timeout_seconds=max(
+            1, int(os.getenv("MAODOU_WORKSPACE_JOB_TIMEOUT_SECONDS", "1800"))
+        ),
+        workspace_max_jobs=max(1, int(os.getenv("MAODOU_WORKSPACE_MAX_JOBS", "2"))),
+        workspace_max_read_chars=max(
+            500, int(os.getenv("MAODOU_WORKSPACE_MAX_READ_CHARS", "12000"))
+        ),
+        workspace_max_write_chars=max(
+            1000, int(os.getenv("MAODOU_WORKSPACE_MAX_WRITE_CHARS", "200000"))
+        ),
+        workspace_max_log_chars=max(
+            1000, int(os.getenv("MAODOU_WORKSPACE_MAX_LOG_CHARS", "50000"))
+        ),
+        workspace_max_schedules=max(
+            1, int(os.getenv("MAODOU_WORKSPACE_MAX_SCHEDULES", "20"))
+        ),
     )
-

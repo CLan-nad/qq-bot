@@ -84,6 +84,7 @@ from .voice import (
     needs_voice_transcript,
     voice_attachments,
 )
+from .workspace import JOB_STATUS_LABELS, WorkspaceService, clip_output
 
 
 logger = logging.getLogger("maodou")
@@ -399,6 +400,11 @@ class MaodouClient(botpy.Client):
         self._active_windows: dict[str, _ActiveWindow] = {}
         self._active_locks: dict[str, asyncio.Lock] = {}
         self._background_task: asyncio.Task[None] | None = None
+        # 通用工作区：文件、隔离命令、后台作业和定时命令。用设置里的独立系统用户
+        # 运行命令；没配置时降级为同用户工作目录（仅适合开发/测试）。
+        self.workspace = WorkspaceService(settings=settings, store=store)
+        self.workspace.set_notifier(self._notify_workspace_job)
+        self.workspace.set_reload_handler(self._reload_runtime_assets)
 
     async def _bot_login(self, token: Token) -> None:
         await super()._bot_login(token)
@@ -463,6 +469,48 @@ class MaodouClient(botpy.Client):
             )
         except Exception:
             logger.exception("failed to persist bot reply")
+
+    async def _notify_workspace_job(self, job: Any) -> bool:
+        """后台作业结束时发一条主动通知；返回是否送达，失败留给后台循环补发。"""
+        status_label = JOB_STATUS_LABELS.get(job.status, job.status)
+        title = job.title or (job.command or "").splitlines()[0][:40]
+        lines = [f"后台任务 #{job.id} {status_label}：{title}"]
+        if job.error:
+            lines.append(job.error)
+        output = (job.output or "").strip()
+        if output:
+            lines.append("最后输出：\n" + clip_output(output, 700))
+        elif job.status == "done":
+            lines.append("（命令没有输出）")
+        lines.append(f"要完整日志可以问我：查看后台任务 {job.id} 的日志")
+        content = self._outgoing_text(job.group_openid, "\n".join(lines))
+        chunks = split_reply_text(
+            content,
+            int(getattr(self.settings, "reply_chunk_chars", 900) or 900),
+        )
+        if not chunks:
+            return False
+        try:
+            for chunk in chunks:
+                await self.api.post_group_message(
+                    group_openid=job.group_openid, content=chunk
+                )
+        except Exception as exc:
+            self._note_rate_limit(job.group_openid, exc)
+            logger.exception("failed to notify workspace job %s", job.id)
+            return False
+        self._remember_bot_reply(job.group_openid, content, "BOT_WORKSPACE_JOB")
+        return True
+
+    def _reload_runtime_assets(self) -> str:
+        """重新读取可热更新的运行资源；目前是表情包库。"""
+        sticker_dir = str(getattr(self.settings, "sticker_dir", "") or "")
+        if not getattr(self.settings, "stickers_enabled", False) or not sticker_dir:
+            return "表情包未启用，没有需要重载的运行资源。"
+        self.stickers = StickerLibrary.load(sticker_dir)
+        count = len(self.stickers)
+        logger.info("reloaded sticker library from %s: %s stickers", sticker_dir, count)
+        return f"已重新加载表情包库：共 {count} 张。"
 
     def _ocr_ready(self) -> bool:
         """OCR 走 DeepSeek 官方通道；没配 key 就整体跳过，不影响看图。"""
@@ -1455,6 +1503,17 @@ class MaodouClient(botpy.Client):
                 await self._send_due_tasks()
             except Exception:
                 logger.exception("failed to send due scheduled tasks")
+
+            try:
+                if self.workspace.enabled:
+                    await self.workspace.run_due_scheduled_jobs(self._now())
+            except Exception:
+                logger.exception("failed to run due workspace scheduled jobs")
+
+            try:
+                await self.workspace.notify_pending_jobs()
+            except Exception:
+                logger.exception("failed to notify pending workspace jobs")
 
             try:
                 await self._maybe_active_followup()
@@ -3116,6 +3175,7 @@ class MaodouClient(botpy.Client):
                 getattr(getattr(message, "author", None), "member_openid", "") or ""
             ),
             identity_context=identity.prompt(),
+            workspace=self.workspace,
         )
 
         result = await agent_run_loop(

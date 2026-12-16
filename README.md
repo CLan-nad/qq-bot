@@ -8,7 +8,8 @@
 - **看图**：收到图片立即在后台识别，不用等 @；连发多张会按顺序处理，同一张图只识别一次，@ 时直接读取已经识别好的结果。截图、课程表、成绩单这类以文字为主的图，会额外走一次 OCR 把原文读出来（表格压成 `a | b | c`），视觉模型负责「这是什么」、OCR 负责「上面写了什么」
 - **听语音**：优先读取 QQ 自带转写；先发语音、下一条再 @ 也能补听，转写会进入当前话题和历史记录
 - **发语音**：明确说「发语音 / 用语音说」时，直接发送一条 QQ 语音，不再先发文字；只有语音失败时才退回文字
-- **搜索与阅读**：联网搜索、总结网页，读 PDF / Word / Excel / 文本，算数或在受限沙箱里跑命令
+- **搜索与阅读**：联网搜索、总结网页，读 PDF / Word / Excel / 文本，算数或跑只读命令
+- **通用工作区**：在按群隔离的持久工作区里读写文件、执行命令、跑后台作业；长任务有作业编号、状态、日志、取消和完成通知。还可以创建「定时执行的命令作业」，到点在同一个工作区里跑固定命令/脚本（比如定期轮换表情包，不需要为表情包写专门功能）。这些能力都通过 QQ 里的自然语言 `@` 指令触发，只有明确授权的成员才能写入/执行
 - **聊天记录检索**：能按你的要求翻当前群的历史消息，找相关原话并结合记忆回答；例如「查一下我们之前聊火锅的那几条」。也支持按时间段回看，例如「我今天中午说过什么」。记录按群隔离，新群不会自动继承旧群数据
 - **消息统计**：可以统计今天、最近几天、本周等范围内每个人发了多少条，由本地数据库直接聚合，不靠猜
 - **提醒**：单次、每天、每周、每年、每年农历；重要日子可提前 N 天预热提醒
@@ -33,6 +34,9 @@
 @小毛豆 查一下我们之前说火锅的那几条
 @小毛豆 最近一周我们谁发得多
 @小毛豆 发语音说晚安
+@小毛豆 在工作区看看有什么文件，写个 hello.py 然后运行一下
+@小毛豆 每周日晚上 8 点在工作区自动跑一次换表情包的脚本
+@小毛豆 刚才那个后台任务跑到哪了？把日志发我看看
 ```
 
 ## 运行
@@ -140,7 +144,7 @@ flowchart TD
     SOCIAL --> SOCIAL_STATE["安静 / 回来 / 查看状态<br/>持久化 social_state"]
 
     AGENT --> LOOP["工具循环<br/>fast 3 次调用 / deep 12 次调用 · 8 回合"]
-    LOOP --> TOOLS["8 个工具<br/>搜索 · 网页 · 文档 · shell<br/>数学 · 节日 · 消息统计 · 记忆检索"]
+    LOOP --> TOOLS["20 个工具<br/>搜索 · 网页 · 文档 · 数学 · 节日 · 统计 · 记忆检索<br/>工作区文件 · 命令 · 后台作业 · 定时命令 · 资源重载"]
     TOOLS --> TOOL_REPLY["循环持有完整证据<br/>直接生成最终回答"]
 
     CHAT --> REPLY["generate_reply<br/>人设化回复"]
@@ -207,7 +211,7 @@ flowchart TD
 
 本地 action 先由代码算出可靠结果，再决定要不要让模型润色：成功确认可以换语气，但编号、报错和「匹配到多条」这类信息保持原样；模型若改写后丢了事实或把成功说成失败，会退回模板。
 
-`agent_run` 内目前有 8 个工具。每轮会把当前时间、提问者和身份信息一起交给工具循环，所以「我今天中午说过什么」可以直接按时间范围回看真实聊天记录，不需要模型先猜关键词：
+`agent_run` 内目前有 20 个工具：8 个查询/检索工具，加上 12 个工作区文件、命令、后台作业、资源重载和定时命令工具。每轮会把当前时间、提问者、身份信息和工作区权限状态一起交给工具循环，所以「我今天中午说过什么」可以直接按时间范围回看真实聊天记录，不需要模型先猜关键词：
 
 | 工具 | 用途 |
 | --- | --- |
@@ -219,10 +223,50 @@ flowchart TD
 | `calendar_query` | 查某个节日或列出未来 30 天节日 |
 | `message_stats` | 直接聚合数据库里的群消息数量；只给日期时，`until` 包含当天 |
 | `memory_search` | 搜索历史消息和长期记忆；支持 `since`/`until` 按时间段回看、`speaker` 按人筛选 |
+| `workspace_list` / `workspace_read` | 列出本群工作区文件、按行号读取文本文件（只读） |
+| `workspace_write` / `workspace_delete` / `workspace_move` | 新建/覆盖/追加文本文件、删除、移动或重命名 |
+| `workspace_run` | 在工作区同步执行一条 shell 命令，默认最多等 30 秒，返回退出码和输出 |
+| `job_start` / `job_status` / `job_logs` / `job_cancel` | 后台启动作业、查看列表/状态、读取实时或最终日志、取消作业 |
+| `schedule_job` | 创建/列出/取消/暂停/恢复定时执行的命令作业（到点跑固定命令） |
+| `workspace_reload_runtime` | 重新加载可热更新的运行资源（目前是表情包库）；`job_start`/`schedule_job` 可带 `reload_after=true` 在成功后自动重载 |
 
-循环使用 OpenAI 兼容的 `tools` 协议。`fast` 最多 3 次工具调用 / 3 个模型回合，`deep` 最多 12 次工具调用 / 8 个模型回合，单回合最多并行 3 个工具；模型不再调用工具、直接给出文本时就结束。调用预算用完后，最后一次「根据已有资料作答」的请求不再携带 `tools`，强迫模型基于证据收口。工具回合负责查证，最终正文使用独立预算；读取响应里的 `finish_reason` 后，不完整回答会自动续写，完整长回答则交给发送层拆条。网页抓取会拦截私网地址，shell 有命令白名单、超时和输出上限，避免模型把服务器当成无限制执行环境。
+循环使用 OpenAI 兼容的 `tools` 协议。`fast` 最多 3 次工具调用 / 3 个模型回合，`deep` 最多 12 次工具调用 / 8 个模型回合，单回合最多并行 3 个工具；模型不再调用工具、直接给出文本时就结束。调用预算用完后，最后一次「根据已有资料作答」的请求不再携带 `tools`，强迫模型基于证据收口。工具回合负责查证，最终正文使用独立预算；读取响应里的 `finish_reason` 后，不完整回答会自动续写，完整长回答则交给发送层拆条。网页抓取会拦截私网地址；旧的只读 `shell_run` 有命令白名单、超时和输出上限；新的工作区命令走独立后台进程、独立工作区和输出上限，不占用回复流程。
 
 > 旧版的 `_handle_web_search` / `_handle_web_fetch` / `_handle_document_read` / `_handle_shell_run` / `_handle_math_eval` / `_handle_memory_search` / `_handle_message_stats` 还留在 `bot.py` 里，但正常分发已经全部走 `agent_run`，不会再从这些旧入口进入。
+
+### 通用工作区与后台作业
+
+这一层在 `maodou/workspace.py`，和表情包、提醒等具体业务无关；`agent_run` 只把它当成一组通用工具使用。工作区默认按群隔离，路径是 `MAODOU_WORKSPACE_ROOT/groups/<群 openid 的哈希>/`，跨对话保留，不能通过 `..`、绝对路径或符号链接逃出去。数据库里的 `workspace_jobs` 保存每次后台命令的发起人、命令、状态、退出码、输出和通知状态；`scheduled_jobs` 保存定时命令；`workspace_audit` 记录文件/命令/作业工具的成功与拒绝操作。
+
+推荐的生产隔离方式是在 Linux 服务器上运行一次：
+
+```bash
+sudo bash /opt/maodou/scripts/setup_workspace_runner.sh
+```
+
+脚本会创建 `maodou-workspace` 系统用户、把 `/var/lib/maodou-workspace` 交给它并让 `maodou` 组可读写、写一条 `maodou` 只能以该用户运行 `/bin/bash` 的 sudo 规则，并收紧 `.env`、`data/`、`backups/` 权限。之后重启机器人，让进程拿到新的附加组。默认配置在 Linux 上就指向这个用户和目录；在 `.env` 里可以用这些键调整：
+
+| 配置 | 默认 | 说明 |
+| --- | --- | --- |
+| `MAODOU_WORKSPACE_ENABLED` | `1` | 关闭后所有工作区工具都返回不可用 |
+| `MAODOU_WORKSPACE_ROOT` | Linux `/var/lib/maodou-workspace`；其他 `data/workspace` | 工作区根目录，**不要放在项目代码目录里**（部署会覆盖） |
+| `MAODOU_WORKSPACE_MODE` | `write` | `readonly` 只能看文件；`write` 才允许写文件、运行命令、管理作业 |
+| `MAODOU_WORKSPACE_EXEC_USER` | Linux `maodou-workspace`；其他空 | 命令以哪个独立系统用户执行；留空则与机器人同用户，仅适合本地开发/测试，不隔离密钥 |
+| `MAODOU_WORKSPACE_ALLOWED_OPENIDS` | 空 | 允许写入/执行/建作业的成员 openid，逗号分隔；留空表示白名单群里的成员都可以。**生产建议只填自己的 openid** |
+| `MAODOU_WORKSPACE_COMMAND_TIMEOUT_SECONDS` | `30` | `workspace_run` 单次同步命令上限 |
+| `MAODOU_WORKSPACE_JOB_TIMEOUT_SECONDS` | `1800` | 后台作业/定时命令单次运行上限 |
+| `MAODOU_WORKSPACE_MAX_JOBS` | `2` | 同时运行的后台作业上限（全局） |
+| `MAODOU_WORKSPACE_MAX_READ_CHARS` / `MAODOU_WORKSPACE_MAX_WRITE_CHARS` / `MAODOU_WORKSPACE_MAX_LOG_CHARS` | `12000` / `200000` / `50000` | 单次读取、写入和日志保留的字符上限 |
+| `MAODOU_WORKSPACE_MAX_SCHEDULES` | `20` | 每群最多进行中的定时命令作业数 |
+
+工作区工具的约束：
+
+- 只有 @ 消息会进入 `agent_run` 并调用这些工具；活跃接话和后台摘要不会触发它们。文件/命令/作业有真实副作用，模型只有在用户明确提出时才应使用；工具层另外用成员白名单和 `readonly` 模式兜底，并把每次调用写入 `workspace_audit`。
+- 命令子进程不继承机器人的环境变量（API key、TTS key 等不进子进程）；独立执行用户不能读 `.env`、数据库和备份目录。**这不是线程级强沙箱**：命令可以访问该用户可读的系统文件和网络，工作区里的代码由用户自己负责，不要把敏感文件放进工作区。
+- 前台 `workspace_run` 有超时且会占住当前工具的等待时间；耗时或常驻命令用 `job_start`，马上返回编号，完成后由后台 watcher 发一条主动通知。作业输出只保留头尾并截断，运行中可用 `job_logs` 看实时输出、`job_cancel` 杀进程组。机器人进程重启时，上一进程未完成的作业会标成「已中断」，不会假装还在跑。
+- 定时命令作业 (`schedule_job`) 复用现有的调度时间规则（单次、每天、每周、每年、农历每年），但保存的是固定命令，不再让模型每次重新理解；到点由后台循环启动普通后台作业，通知、日志、取消和并发限流与手动作业一致。它和 `scheduled_tasks`（发提醒文本）是两套表。
+- 可热更新的运行资源目前只有表情包库：它在启动时读 `MAODOU_STICKER_DIR` 下的 `manifest.json`。如果要用通用能力定期换表情包，把 `MAODOU_STICKER_DIR` 指向工作区里一个可写的运行时目录（例如 `/var/lib/maodou-workspace/stickers`，不要改 `/opt/maodou` 里受 git 管理的文件），让命令替换图片和清单，再用 `workspace_reload_runtime` 或给作业/定时作业带 `reload_after=true`；成功后自动重载，失败则不动。当前没有专用表情包管理 action，这一流程只是普通脚本加通用重载。
+- 第一版不提供交互式 PTY 终端；`workspace_run`/`job_start` 都是无交互命令。不提供对个人电脑的执行能力。
 
 ### 数据与后台任务
 
@@ -243,12 +287,16 @@ flowchart TD
 | `image_ocr` | 图片字节指纹到 OCR 原文的缓存（与描述分开存，互不覆盖） |
 | `care_log` | 主动关心的发送记录与节流依据 |
 | `face_tokens` | 群里见过的 QQ 小表情名字与标签 |
+| `workspace_jobs` | 后台命令作业：发起人、命令、状态、退出码、输出、耗时与是否已通知 |
+| `scheduled_jobs` | 定时执行的命令作业：周期、下次时间、上次作业和失败次数 |
+| `workspace_audit` | 工作区文件/命令/作业工具的操作审计（含权限拒绝） |
 
 启动时 `store.py` 先建最终版 schema，再用 `PRAGMA table_info` 探测旧库缺列并 `ALTER TABLE`。只有约束本身变化（例如任务类型新增 `yearly`）时才整表重建，迁移过程不改写已有业务数据。
 
 `on_ready` 后会启动一个后台循环：
 
 - 每 `MAODOU_SCHEDULER_INTERVAL_SECONDS`（默认 30 秒）检查到期任务，发送后计算下一次运行时间。
+- 同一轮后台检查还会运行到点的通用定时命令作业（`scheduled_jobs`），并补发尚未送达的作业完成通知。
 - 同一轮后台检查会处理活跃会话：安静达到 `MAODOU_ACTIVE_FOLLOWUP_SECONDS`（默认 180 秒）后，最多判断一次要不要主动补话。
 - 每 `MAODOU_MEMORY_INTERVAL_SECONDS`（默认 300 秒）把攒够的消息压成摘要。
 - 未 @ 且不在活跃窗口的消息，先过 `care.py` 关键词预筛，再交给便宜模型判断要不要关心；同人冷却、每人每日上限、每群主动消息上限和 `care_log` 去重共同限流。
@@ -290,10 +338,14 @@ flowchart TD
 
 部署会确认工作区干净且已 push，测试不过直接中止，健康检查失败自动回滚；版本记录在 `/var/lib/maodou-deploy/`。CI（GitHub Actions）在每次 push / PR 上跑 `compileall` 和全部单测。
 
+首次启用通用工作区时，在服务器上以 root 跑一次 [setup_workspace_runner.sh](scripts/setup_workspace_runner.sh)（见上面「通用工作区与后台作业」），然后重启服务让 `maodou` 用户拿到附加组。脚本是幂等的；日常部署不会自动改系统用户和 sudo 规则。若修改了 `MAODOU_WORKSPACE_ROOT` 或 `MAODOU_WORKSPACE_EXEC_USER`，要把相同的值传给脚本；若关掉工作区，则不需要执行。
+
 换群后会拿到新的 `group_openid`，记忆等于清空；用 `scripts/migrate_group.py` 把旧群数据搬过去（加 `--list` 看群，`--dry-run` 预览，写库前自动留快照）。
 
 ## 隐私
 
 聊天记录、媒体转写、图片描述和长期记忆都存在部署机器本地；生成回复时只把所需上下文发给配置的大模型服务。图片和语音原文件只在内存中识别/转写，原文件不落盘；数据库保存消息元数据、临时媒体 URL、图片文字指纹和语音转写。发送语音时，待朗读文本会交给 QwenCloud、Edge TTS 或你配置的其他 TTS 服务。`.env` 已加入 `.gitignore`，密钥不会提交。
+
+通用工作区里由机器人创建/处理的文件会保存在服务器的 `MAODOU_WORKSPACE_ROOT` 下，并按群隔离；命令输出、文件和日志的部分内容会进入模型上下文。不要在工作区里存放 API key、密码等敏感信息。工作区命令以 `MAODOU_WORKSPACE_EXEC_USER` 指定的独立 Linux 用户运行；如果该值为空（通常只在本地开发/测试），命令与机器人同用户，不能隔离 `.env` 和数据库。`scripts/setup_workspace_runner.sh` 会检查执行用户读不到 `.env` 和 SQLite。
 
 表情图由群主提供，版权归原权利人，仅供私人群内使用。
