@@ -24,6 +24,7 @@ from .tools import (
     ToolResult,
     eval_math,
     fetch_page,
+    fetch_page_images,
     read_document,
     run_shell,
     search_web,
@@ -372,6 +373,51 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "parameters": {"type": "object", "properties": {}},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_page_images",
+            "description": "打开一个网页的原始 HTML，提取页面里的图片候选地址（og:image、img 的 alt/宽高/链接）。web_search 找到的是网页时，用它找可下载的图片；之后用 workspace_download 下载。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "要提取图片的网页 URL"},
+                    "query": {"type": "string", "description": "想找的图片关键词，比如酷拉；用来给候选排序"},
+                    "limit": {"type": "integer", "description": "最多返回多少张候选图，默认 8"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "workspace_download",
+            "description": "把一个 http/https 的图片或文件 URL 下载到本群工作区，返回保存路径、类型和大小。之后用 workspace_send_image 发送图片。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "要下载的直链 URL"},
+                    "path": {"type": "string", "description": "保存到工作区的相对路径，如 images/kula.jpg；可省略由工具自动起名"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "workspace_send_image",
+            "description": "把本群工作区里的一张图片加入本轮回复：文字发送完后会作为单独一条图片消息发到群里。先 workspace_download，再用本工具；只支持 JPG/PNG/GIF/WebP。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "工作区里的图片相对路径，比如 images/kula.jpg"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
 ]
 
 AGENT_OPERATION_PROMPT = """你正在执行 agent_run 工具任务。下面是操作层规则，和前面的全局人设一起使用。
@@ -390,6 +436,8 @@ AGENT_OPERATION_PROMPT = """你正在执行 agent_run 工具任务。下面是�
 - job_start / job_status / job_logs / job_cancel：后台运行命令、看状态或日志、取消作业
 - schedule_job：创建/查看/取消/暂停/恢复定时执行的命令作业（到点跑固定命令，不是发提醒文本）
 - workspace_reload_runtime：重新加载可热更新的运行资源（目前是表情包库）；job_start / schedule_job 带 reload_after=true 时成功后自动执行
+- web_page_images：抓网页 HTML 里的图片候选（alt/尺寸/链接）；只拿到页面链接、没拿到图片直链时用它
+- workspace_download：把图片/文件 URL 下载到工作区；workspace_send_image：把工作区图片加入本轮回复，文字后单独发图
 
 工作方式：
 1. 先理解用户真正要完成的任务，只调用能补足信息的工具。
@@ -403,6 +451,7 @@ AGENT_OPERATION_PROMPT = """你正在执行 agent_run 工具任务。下面是�
 9. 工作区按群隔离并跨对话保留，不能访问机器人源码、配置和数据库。文件工具只接受相对路径。超过几十秒或有持续进程的命令必须用 job_start，不要用 workspace_run 死等；启动后告诉用户作业编号，完成或失败会自动通知群。
 10. 定时执行命令用 schedule_job（时间字段规则和 task_create 相同：once 填 datetime，daily 填 time，weekly 填 time+weekday，yearly/lunar_yearly 填 time+month+day）。只是定时发一句提醒或生成文本，仍然用 task_create；两者不要混用。
 11. 如果任务要替换表情包等可热更新资源，在工作区里生成/替换文件后，需要让机器人重新加载才会生效：立即重载用 workspace_reload_runtime；后台作业或定时命令在命令成功结束后需要重载，就把 reload_after 设为 true。资源目录和清单格式以工作区状态/现有文件为准；不确定时先查看或询问。
+12. 用户让你找图片并发群里时，不要只把网页链接交回去说“没抓到直链”。流程：web_search 找到相关页面 → web_page_images 提取页面候选图（query 传用户找的名字）→ 选一张候选，用 workspace_download 下到工作区 → 成功后用 workspace_send_image 加入本轮回复。下载回来的类型不是图片、或发送失败时，换一个候选再试；最后才如实说没找到。发送图片必须调用 workspace_send_image，光在正文里写链接不算发图。
 
 预算：
 - fast：最多 3 次工具调用、3 个模型回合，适合简单事实查询。
@@ -475,6 +524,7 @@ class AgentContext:
     requester_openid: str = ""
     identity_context: str = ""
     workspace: Any = None  # WorkspaceService；未接入时工作区工具返回不可用
+    pending_image: str = ""  # workspace_send_image 选中的本地图片路径，回复发送层会附带
 
 
 def _format_search_result(result: ToolResult) -> str:
@@ -717,6 +767,39 @@ async def _execute_workspace_tool(
             audit("ok")
             return result
 
+        if name == "workspace_download":
+            url = str(arguments.get("url") or "")
+            path = str(arguments.get("path") or "")
+            detail = f"{url} -> {path}"
+            result = await workspace.download_file(
+                group_openid=group,
+                url=url,
+                path=path,
+                requester_openid=requester_openid,
+            )
+            audit("ok", extra=f"{result.size} bytes")
+            hint = (
+                "下一步可以用 workspace_send_image 把它加入本轮回复。"
+                if result.is_image
+                else "响应内容不是可识别的图片字节，不能当图片发送。"
+            )
+            return (
+                f"已下载到 {result.relative_path}（{result.size} 字节，"
+                f"{result.content_type}）。{hint}"
+            )
+
+        if name == "workspace_send_image":
+            path = str(arguments.get("path") or "")
+            detail = path
+            if getattr(ctx, "pending_image", ""):
+                raise WorkspaceError("本轮已经附加了一张图片，只能发送一张")
+            image_path = workspace.prepare_outbound_image(
+                group, path, requester_openid=requester_openid
+            )
+            ctx.pending_image = image_path
+            audit("ok")
+            return f"已将 {path} 加入本轮待发送图片，文字发完后会单独发出。"
+
         if name == "schedule_job":
             op = str(arguments.get("op") or "list").strip().lower()
             if op == "list":
@@ -816,6 +899,20 @@ async def _execute_tool(
             )
             if not result.ok:
                 return f"网页读取失败：{result.error}"
+            return result.output
+
+        elif name == "web_page_images":
+            url = str(arguments.get("url") or "").strip()
+            if not url:
+                return "错误：URL 不能为空"
+            result = await fetch_page_images(
+                url,
+                query=str(arguments.get("query") or ""),
+                limit=_optional_int(arguments.get("limit")) or 8,
+                timeout=max(20.0, float(ctx.search_timeout_seconds or 12)),
+            )
+            if not result.ok:
+                return f"图片提取失败：{result.error}"
             return result.output
 
         elif name == "document_read":

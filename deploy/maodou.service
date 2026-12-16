@@ -13,7 +13,8 @@ Restart=always
 RestartSec=5
 TimeoutStopSec=20
 Environment=PYTHONUTF8=1
-NoNewPrivileges=true
+# 不要加 NoNewPrivileges=true：通用工作区命令要通过 sudo -n 切换到低权限的
+# maodou-workspace 用户执行，这个标志会连带把 sudo 的 setuid 权限变化禁掉。
 PrivateTmp=true
 
 [Install]

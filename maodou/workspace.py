@@ -25,10 +25,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import unquote, urlparse
 from zoneinfo import ZoneInfo
 
+from .images import SUPPORTED_IMAGE_TYPES, sniff_image_content_type
 from .scheduling import advance_task, resolve_next_run, schedule_label
 from .store import ScheduledJob, WorkspaceJob
+from .tools import DownloadError, download_url_bytes
 
 
 logger = logging.getLogger("maodou.workspace")
@@ -66,6 +69,28 @@ class CommandResult:
     @property
     def ok(self) -> bool:
         return self.exit_code == 0 and not self.timed_out
+
+
+@dataclass(frozen=True)
+class DownloadResult:
+    """下载到工作区的文件信息。"""
+
+    relative_path: str
+    absolute_path: str
+    content_type: str
+    size: int
+    is_image: bool
+
+
+class WorkspaceImageReply(str):
+    """一条回复正文，发送层会在文字后面单独发送一张工作区图片。"""
+
+    workspace_image_path = ""
+
+    def __new__(cls, text: str, image_path: str) -> "WorkspaceImageReply":
+        value = super().__new__(cls, text)
+        value.workspace_image_path = str(image_path)
+        return value
 
 
 @dataclass
@@ -566,6 +591,120 @@ class WorkspaceService:
             f"已把 {self._relative(group_openid, src)} 移动到 "
             f"{self._relative(group_openid, dst)}。"
         )
+
+    # ---------- 下载与发送图片 ----------
+
+    @staticmethod
+    def _download_filename(url: str, extension: str) -> str:
+        raw_name = Path(unquote(urlparse(url).path)).name
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._")
+        if not safe_name:
+            safe_name = "download-" + uuid.uuid4().hex[:10]
+        if len(safe_name) > 80:
+            safe_name = safe_name[:80]
+        if extension and not Path(safe_name).suffix:
+            safe_name += extension
+        return safe_name
+
+    async def download_file(
+        self,
+        *,
+        group_openid: str,
+        url: str,
+        path: str = "",
+        requester_openid: str = "",
+        timeout_seconds: float = 30.0,
+    ) -> DownloadResult:
+        """下载一个 URL 的原始字节到本群工作区（图片、文件都行）。"""
+        self._require_write(requester_openid)
+        url = (url or "").strip()
+        if not url:
+            raise WorkspaceError("下载地址不能为空")
+        max_bytes = self._int_setting(
+            "workspace_max_download_bytes", 10 * 1024 * 1024, minimum=1024
+        )
+        try:
+            data, header_type, final_url = await download_url_bytes(
+                url, max_bytes=max_bytes, timeout=timeout_seconds
+            )
+        except DownloadError as exc:
+            raise WorkspaceError(f"下载失败：{exc}") from exc
+        content_type = (header_type or "").strip().lower() or "application/octet-stream"
+        sniffed = sniff_image_content_type(data)
+        effective_type = sniffed or content_type
+        ext = {
+            "image/jpeg": ".jpg",
+            "image/png": ".png",
+            "image/gif": ".gif",
+            "image/webp": ".webp",
+            "text/html": ".html",
+            "text/plain": ".txt",
+            "application/json": ".json",
+            "application/pdf": ".pdf",
+        }.get(effective_type, "")
+        base = self._group_dir(group_openid)
+        raw_path = str(path or "").strip()
+        if raw_path:
+            target = self.resolve(group_openid, raw_path)
+            if raw_path.endswith("/") or (target.exists() and target.is_dir()):
+                target = target / self._download_filename(final_url, ext)
+            elif not target.suffix and ext:
+                target = target.with_name(target.name + ext)
+        else:
+            target = self.resolve(
+                group_openid,
+                "downloads/" + self._download_filename(final_url, ext),
+            )
+        if target == base:
+            raise WorkspaceError("不能把工作区根目录当作下载目标")
+        self._ensure_parent_dirs(base, target.parent)
+        try:
+            temp = target.parent / f".maodou-download-{uuid.uuid4().hex}"
+            with open(temp, "wb") as handle:
+                handle.write(data)
+            self._fix_file_mode(temp, preserve_from=target if target.exists() else None)
+            os.replace(temp, target)
+        except OSError as exc:
+            raise WorkspaceError(f"写入下载文件失败：{exc}") from exc
+        relative = self._relative(group_openid, target)
+        return DownloadResult(
+            relative_path=relative,
+            absolute_path=str(target),
+            content_type=effective_type,
+            size=len(data),
+            is_image=sniffed is not None,
+        )
+
+    def prepare_outbound_image(
+        self,
+        group_openid: str,
+        path: str,
+        *,
+        requester_openid: str = "",
+    ) -> str:
+        """校验工作区里的图片可以发送，返回绝对路径。"""
+        self._require_access(requester_openid)
+        target = self.resolve(group_openid, path)
+        if not target.exists() or not target.is_file():
+            raise WorkspaceError(f"图片不存在：{path}")
+        max_bytes = self._int_setting(
+            "workspace_max_download_bytes", 10 * 1024 * 1024, minimum=1024
+        )
+        try:
+            size = target.stat().st_size
+            with open(target, "rb") as handle:
+                head = handle.read(32)
+        except OSError as exc:
+            raise WorkspaceError(f"无法读取图片：{exc}") from exc
+        if size > max_bytes:
+            raise WorkspaceError(
+                f"图片太大（{size} 字节，上限 {max_bytes} 字节）"
+            )
+        if sniff_image_content_type(head) not in SUPPORTED_IMAGE_TYPES:
+            raise WorkspaceError(
+                "这不是可发送的图片（只支持 JPG / PNG / GIF / WebP），请确认下载到的不是网页"
+            )
+        return str(target)
 
     # ---------- 命令进程 ----------
 

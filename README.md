@@ -9,7 +9,7 @@
 - **听语音**：优先读取 QQ 自带转写；先发语音、下一条再 @ 也能补听，转写会进入当前话题和历史记录
 - **发语音**：明确说「发语音 / 用语音说」时，直接发送一条 QQ 语音，不再先发文字；只有语音失败时才退回文字
 - **搜索与阅读**：联网搜索、总结网页，读 PDF / Word / Excel / 文本，算数或跑只读命令
-- **通用工作区**：在按群隔离的持久工作区里读写文件、执行命令、跑后台作业；长任务有作业编号、状态、日志、取消和完成通知。还可以创建「定时执行的命令作业」，到点在同一个工作区里跑固定命令/脚本（比如定期轮换表情包，不需要为表情包写专门功能）。这些能力都通过 QQ 里的自然语言 `@` 指令触发，只有明确授权的成员才能使用工作区工具
+- **通用工作区**：在按群隔离的持久工作区里读写文件、执行命令、跑后台作业；可以从网页找图片候选、下载到工作区并作为图片发回群里。长任务有作业编号、状态、日志、取消和完成通知。还可以创建「定时执行的命令作业」，到点在同一个工作区里跑固定命令/脚本（比如定期轮换表情包，不需要为表情包写专门功能）。这些能力都通过 QQ 里的自然语言 `@` 指令触发，只有明确授权的成员才能使用工作区工具
 - **聊天记录检索**：能按你的要求翻当前群的历史消息，找相关原话并结合记忆回答；例如「查一下我们之前聊火锅的那几条」。也支持按时间段回看，例如「我今天中午说过什么」。记录按群隔离，新群不会自动继承旧群数据
 - **消息统计**：可以统计今天、最近几天、本周等范围内每个人发了多少条，由本地数据库直接聚合，不靠猜
 - **提醒**：单次、每天、每周、每年、每年农历；重要日子可提前 N 天预热提醒
@@ -144,7 +144,7 @@ flowchart TD
     SOCIAL --> SOCIAL_STATE["安静 / 回来 / 查看状态<br/>持久化 social_state"]
 
     AGENT --> LOOP["工具循环<br/>fast 3 次调用 / deep 12 次调用 · 8 回合"]
-    LOOP --> TOOLS["20 个工具<br/>搜索 · 网页 · 文档 · 数学 · 节日 · 统计 · 记忆检索<br/>工作区文件 · 命令 · 后台作业 · 定时命令 · 资源重载"]
+    LOOP --> TOOLS["23 个工具<br/>搜索 · 网页 · 图片提取 · 文档 · 数学 · 节日 · 统计 · 记忆检索<br/>工作区文件 · 下载发图 · 命令 · 后台作业 · 定时命令 · 资源重载"]
     TOOLS --> TOOL_REPLY["循环持有完整证据<br/>直接生成最终回答"]
 
     CHAT --> REPLY["generate_reply<br/>人设化回复"]
@@ -211,12 +211,13 @@ flowchart TD
 
 本地 action 先由代码算出可靠结果，再决定要不要让模型润色：成功确认可以换语气，但编号、报错和「匹配到多条」这类信息保持原样；模型若改写后丢了事实或把成功说成失败，会退回模板。
 
-`agent_run` 内目前有 20 个工具：8 个查询/检索工具，加上 12 个工作区文件、命令、后台作业、资源重载和定时命令工具。每轮会把当前时间、提问者、身份信息和工作区权限状态一起交给工具循环，所以「我今天中午说过什么」可以直接按时间范围回看真实聊天记录，不需要模型先猜关键词：
+`agent_run` 内目前有 23 个工具：9 个查询/检索工具（含网页图片候选提取），加上 14 个工作区文件、下载、发图、命令、后台作业、资源重载和定时命令工具。每轮会把当前时间、提问者、身份信息和工作区权限状态一起交给工具循环，所以「我今天中午说过什么」可以直接按时间范围回看真实聊天记录，不需要模型先猜关键词：
 
 | 工具 | 用途 |
 | --- | --- |
 | `web_search` | 联网搜索，返回标题、链接、来源和摘要 |
 | `web_fetch` | 打开并阅读指定网页正文 |
+| `web_page_images` | 打开网页原始 HTML，提取 `og:image` / `img` 候选（含 alt、尺寸、图片直链）并排序 |
 | `document_read` | 读取 PDF / Word / Excel 等文档 |
 | `shell_run` | 在服务器执行受限只读命令；默认禁止写操作和危险模式 |
 | `math_eval` | 用 AST 校验后的表达式做数学计算 |
@@ -225,6 +226,8 @@ flowchart TD
 | `memory_search` | 搜索历史消息和长期记忆；支持 `since`/`until` 按时间段回看、`speaker` 按人筛选 |
 | `workspace_list` / `workspace_read` | 列出本群工作区文件、按行号读取文本文件（只读） |
 | `workspace_write` / `workspace_delete` / `workspace_move` | 新建/覆盖/追加文本文件、删除、移动或重命名 |
+| `workspace_download` | 把 http/https 图片或文件 URL 下载到工作区，逐跳拦截私网地址并限制大小 |
+| `workspace_send_image` | 把工作区里的一张图片加入本轮回复；文字发完后用下一个 `msg_seq` 单独发图 |
 | `workspace_run` | 在工作区同步执行一条 shell 命令，默认最多等 30 秒，返回退出码和输出 |
 | `job_start` / `job_status` / `job_logs` / `job_cancel` | 后台启动作业、查看列表/状态、读取实时或最终日志、取消作业 |
 | `schedule_job` | 创建/列出/取消/暂停/恢复定时执行的命令作业（到点跑固定命令） |
@@ -246,6 +249,8 @@ sudo bash /opt/maodou/scripts/setup_workspace_runner.sh
 
 脚本会创建 `maodou-workspace` 系统用户、把 `/var/lib/maodou-workspace` 交给它并让 `maodou` 组可读写、写一条 `maodou` 只能以该用户运行 `/bin/bash` 的 sudo 规则，并收紧 `.env`、`data/`、`backups/` 权限。之后重启机器人，让进程拿到新的附加组。默认配置在 Linux 上就指向这个用户和目录；在 `.env` 里可以用这些键调整：
 
+`deploy/maodou.service` 特意没有设置 `NoNewPrivileges=true`：它会让 `sudo -n -u maodou-workspace` 也失败，工作区命令会全部返回权限错误。更新服务器上的 unit 后记得 `systemctl daemon-reload` 并重启。
+
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |
 | `MAODOU_WORKSPACE_ENABLED` | `1` | 关闭后所有工作区工具都返回不可用 |
@@ -257,6 +262,7 @@ sudo bash /opt/maodou/scripts/setup_workspace_runner.sh
 | `MAODOU_WORKSPACE_JOB_TIMEOUT_SECONDS` | `1800` | 后台作业/定时命令单次运行上限 |
 | `MAODOU_WORKSPACE_MAX_JOBS` | `2` | 同时运行的后台作业上限（全局） |
 | `MAODOU_WORKSPACE_MAX_READ_CHARS` / `MAODOU_WORKSPACE_MAX_WRITE_CHARS` / `MAODOU_WORKSPACE_MAX_LOG_CHARS` | `12000` / `200000` / `50000` | 单次读取、写入和日志保留的字符上限 |
+| `MAODOU_WORKSPACE_MAX_DOWNLOAD_BYTES` | `10485760` | 单次下载/发送图片的大小上限（字节，10 MiB） |
 | `MAODOU_WORKSPACE_MAX_SCHEDULES` | `20` | 每群最多进行中的定时命令作业数 |
 
 工作区工具的约束：
@@ -266,6 +272,7 @@ sudo bash /opt/maodou/scripts/setup_workspace_runner.sh
 - 前台 `workspace_run` 有超时且会占住当前工具的等待时间；耗时或常驻命令用 `job_start`，马上返回编号，完成后由后台 watcher 发一条主动通知。作业输出只保留头尾并截断，运行中可用 `job_logs` 看实时输出、`job_cancel` 杀进程组。机器人进程重启时，上一进程未完成的作业会标成「已中断」，不会假装还在跑。
 - 定时命令作业 (`schedule_job`) 复用现有的调度时间规则（单次、每天、每周、每年、农历每年），但保存的是固定命令，不再让模型每次重新理解；到点由后台循环启动普通后台作业，通知、日志、取消和并发限流与手动作业一致。它和 `scheduled_tasks`（发提醒文本）是两套表。
 - 可热更新的运行资源目前只有表情包库：它在启动时读 `MAODOU_STICKER_DIR` 下的 `manifest.json`。如果要用通用能力定期换表情包，把 `MAODOU_STICKER_DIR` 指向工作区里一个可写的运行时目录（例如 `/var/lib/maodou-workspace/stickers`，不要改 `/opt/maodou` 里受 git 管理的文件），让命令替换图片和清单，再用 `workspace_reload_runtime` 或给作业/定时作业带 `reload_after=true`；成功后自动重载，失败则不动。当前没有专用表情包管理 action，这一流程只是普通脚本加通用重载。
+- 找图发图走通用工具链：`web_search` 找网页 → `web_page_images` 从网页 HTML 提取候选图片（带 alt/尺寸）→ `workspace_download` 下载到工作区 → `workspace_send_image` 把工作区图片加入本轮回复。`workspace_send_image` 只接受 JPG/PNG/GIF/WebP；不支持直接把外链图片当消息发送。
 - 第一版不提供交互式 PTY 终端；`workspace_run`/`job_start` 都是无交互命令。不提供对个人电脑的执行能力。
 
 ### 数据与后台任务

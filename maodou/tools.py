@@ -9,9 +9,10 @@ import re
 import socket
 import subprocess
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from io import BytesIO
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx2
 
@@ -279,6 +280,295 @@ async def search_web(
     if not data:
         return ToolResult(ok=False, error="DeepSeek 搜索没有返回可用结果")
     return ToolResult(ok=True, data=data)
+
+
+class DownloadError(Exception):
+    """下载失败；消息可以直接给模型/用户看。"""
+
+
+async def download_url_bytes(
+    url: str,
+    *,
+    max_bytes: int = 10 * 1024 * 1024,
+    timeout: float = 30.0,
+) -> tuple[bytes, str, str]:
+    """带逐跳私网校验和大小的 HTTP(S) 下载。
+
+    返回 ``(bytes, content_type, final_url)``。外部内容都是不可信数据，所以这里不
+    跟随到内网，也不把无限大的响应读进内存。网页正文仍优先走 DeepSeek fetch_api；
+    这个函数给图片/文件这类需要原始字节的用途。
+    """
+    current = (url or "").strip()
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    async with httpx2.AsyncClient(follow_redirects=False, timeout=timeout) as client:
+        for _hop in range(6):
+            parsed = urlparse(current)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                raise DownloadError("下载地址必须是 http/https URL")
+            if is_private_host(parsed.hostname):
+                raise DownloadError("下载地址指向内网或被禁止的主机")
+            try:
+                async with client.stream("GET", current, headers=headers) as response:
+                    status = response.status_code
+                    if status in {301, 302, 303, 307, 308}:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise DownloadError("下载地址重定向缺少目标")
+                        current = urljoin(current, location)
+                        continue
+                    if status >= 400:
+                        raise DownloadError(f"下载失败：HTTP {status}")
+                    content_type = (
+                        response.headers.get("content-type", "")
+                        .split(";", 1)[0]
+                        .strip()
+                        .lower()
+                        or "application/octet-stream"
+                    )
+                    declared = response.headers.get("content-length", "")
+                    if declared.isdigit() and int(declared) > max_bytes:
+                        raise DownloadError(
+                            f"文件太大（{int(declared)} 字节，上限 {max_bytes} 字节）"
+                        )
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in response.aiter_bytes():
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise DownloadError(
+                                f"文件超过大小上限 {max_bytes} 字节，已放弃下载"
+                            )
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+                    if not data:
+                        raise DownloadError("下载结果为空")
+                    return data, content_type, current
+            except DownloadError:
+                raise
+            except httpx2.TimeoutException as exc:
+                raise DownloadError("下载超时") from exc
+            except httpx2.HTTPError as exc:
+                raise DownloadError(f"下载网络错误：{exc}") from exc
+    raise DownloadError("下载重定向次数过多")
+
+
+def _positive_int(value: Any) -> int:
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed > 0 else 0
+
+
+class _PageImageParser(HTMLParser):
+    """从一个 HTML 页面里抓 og:image / img 的候选地址，不执行脚本。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.items: list[tuple[str, str, str, int, int]] = []
+        self.title_parts: list[str] = []
+        self._in_title = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {key.lower(): (value or "") for key, value in attrs}
+        if tag.lower() == "title":
+            self._in_title = True
+        elif tag.lower() == "meta":
+            key = (
+                values.get("property") or values.get("name") or ""
+            ).strip().lower()
+            if key in {
+                "og:image",
+                "og:image:url",
+                "og:image:secure_url",
+                "twitter:image",
+                "twitter:image:src",
+            }:
+                content = values.get("content", "").strip()
+                if content:
+                    self.items.append((content, "", "og", 0, 0))
+        elif tag.lower() == "img":
+            alt = (values.get("alt") or values.get("title") or "").strip()
+            width = _positive_int(values.get("width"))
+            height = _positive_int(values.get("height"))
+            raw_values: list[str] = []
+            for key in (
+                "src",
+                "data-src",
+                "data-original",
+                "data-lazy-src",
+                "data-lazyload",
+                "data-url",
+            ):
+                value = values.get(key, "").strip()
+                if value:
+                    raw_values.append(value)
+            srcset = values.get("srcset") or values.get("data-srcset") or ""
+            if srcset:
+                best = ""
+                best_width = -1
+                for part in srcset.split(","):
+                    bits = part.strip().split()
+                    if not bits:
+                        continue
+                    candidate_width = 0
+                    if len(bits) > 1 and bits[1].lower().endswith("w"):
+                        candidate_width = _positive_int(bits[1][:-1])
+                    if candidate_width >= best_width:
+                        best = bits[0]
+                        best_width = candidate_width
+                if best:
+                    raw_values.append(best)
+            for value in raw_values:
+                self.items.append((value, alt, "img", width, height))
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "title":
+            self._in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title_parts.append(data)
+
+
+def extract_page_image_candidates(
+    html_text: str,
+    base_url: str,
+    *,
+    query: str = "",
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """从 HTML 里提取图片候选并按相关度排序（纯函数，方便离线测试）。"""
+    parser = _PageImageParser()
+    try:
+        parser.feed(html_text or "")
+        parser.close()
+    except Exception:
+        pass
+    page_title = re.sub(r"\s+", " ", "".join(parser.title_parts)).strip()[:160]
+    terms = [
+        term.lower()
+        for term in re.split(r"[\s,，。/|_\-]+", (query or "").strip())
+        if term
+    ]
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    seen: dict[str, int] = {}
+    for order, (raw, alt, kind, width, height) in enumerate(parser.items):
+        raw = raw.strip().strip("'\"")
+        if not raw or raw.startswith(("data:", "javascript:", "#")):
+            continue
+        absolute = urljoin(base_url, raw)
+        parsed = urlparse(absolute)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            continue
+        absolute = urlunparse(
+            (parsed.scheme, parsed.netloc, parsed.path, parsed.params, parsed.query, "")
+        )
+        lower_url = absolute.lower()
+        if lower_url.endswith(".svg") or ".svg?" in lower_url:
+            continue
+        display_alt = alt.strip() or (page_title if kind == "og" else "")
+        haystack = (display_alt + " " + absolute).lower()
+        score = 4.0 if kind == "og" else 1.0
+        if terms:
+            score += 5.0 * sum(1 for term in terms if term in haystack)
+        if display_alt:
+            score += 1.0
+        area = width * height
+        if area >= 200_000:
+            score += 4.0
+        elif area >= 40_000:
+            score += 1.0
+        elif width and height and max(width, height) <= 120:
+            score -= 2.0
+        if lower_url.split("?", 1)[0].endswith((".jpg", ".jpeg", ".png", ".gif")):
+            score += 2.0
+        elif lower_url.split("?", 1)[0].endswith(".webp"):
+            score += 0.5
+        if any(
+            token in lower_url
+            for token in (
+                "favicon",
+                "sprite",
+                "/icon",
+                "icon-",
+                "logo.",
+                "avatar",
+                "placeholder",
+                "spinner",
+                "loading.gif",
+            )
+        ):
+            score -= 4.0
+        candidate = {
+            "image_url": absolute,
+            "alt": display_alt,
+            "width": width,
+            "height": height,
+            "kind": kind,
+            "page_title": page_title,
+        }
+        if absolute in seen:
+            index = seen[absolute]
+            if score > scored[index][0]:
+                scored[index] = (score, index, candidate)
+            continue
+        seen[absolute] = len(scored)
+        scored.append((score, order, candidate))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    limit = max(1, min(20, int(limit or 8)))
+    return [item[2] for item in scored[:limit]]
+
+
+async def fetch_page_images(
+    url: str,
+    *,
+    query: str = "",
+    limit: int = 8,
+    timeout: float = 30.0,
+    max_bytes: int = 3 * 1024 * 1024,
+) -> ToolResult:
+    """打开网页原始 HTML，列出页面里的候选图片链接（不是下载图片）。"""
+    try:
+        data, content_type, final_url = await download_url_bytes(
+            url, max_bytes=max_bytes, timeout=timeout
+        )
+    except DownloadError as exc:
+        return ToolResult(ok=False, error=str(exc))
+    if "html" not in content_type and "xml" not in content_type:
+        return ToolResult(
+            ok=False,
+            error=f"这个地址返回的是 {content_type}，不是网页；如果它本身就是图片，直接下载使用",
+        )
+    text = data.decode("utf-8", errors="replace")
+    if "charset=gb" in content_type or ("\ufffd" in text[:2000] and "utf-8" not in content_type):
+        try:
+            text = data.decode("gb18030", errors="replace")
+        except UnicodeDecodeError:
+            pass
+    candidates = extract_page_image_candidates(
+        text, final_url, query=query, limit=limit
+    )
+    if not candidates:
+        return ToolResult(ok=False, error="这个页面里没有解析到可用的图片链接")
+    for item in candidates:
+        item["source_page"] = final_url
+    page_title = candidates[0].get("page_title") or final_url
+    lines = [f"页面：{page_title}", f"来源：{final_url}"]
+    for index, item in enumerate(candidates, 1):
+        dims = ""
+        if item.get("width") and item.get("height"):
+            dims = f"（{item['width']}×{item['height']}）"
+        lines.append(
+            f"{index}. {item.get('alt') or '（无描述）'}{dims}\n   {item['image_url']}"
+        )
+    return ToolResult(ok=True, output="\n".join(lines), data=candidates)
 
 
 def _plain_text(data: bytes, content_type: str) -> str:

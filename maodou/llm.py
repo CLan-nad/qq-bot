@@ -106,7 +106,7 @@ INTENT_SYSTEM_PROMPT = """你是小毛豆的意图解析器。你只输出一个
 - address_set: 定下、取消或查看“我该怎么称呼某个人”
 - bot_pref: 查看或修改这个群的偏好设置（要不要主动关心、多久一次等）
 - social_control: 让你暂时安静/闭嘴/别插话、恢复说话，或查询你现在的社交状态
-- agent_run: 调用本地工具完成任务。可用工具：联网搜索(web_search)、打开网页(web_fetch)、读文档(document_read)、跑只读命令(shell_run)、算数学(math_eval)、查节日(calendar_query)、统计消息量(message_stats)、搜索聊天记录和记忆(memory_search)、读写本群持久工作区文件(workspace_*)、在工作区执行命令(workspace_run / job_*)、定时执行命令(schedule_job)
+- agent_run: 调用本地工具完成任务。可用工具：联网搜索(web_search)、打开网页(web_fetch / web_page_images)、读文档(document_read)、跑只读命令(shell_run)、算数学(math_eval)、查节日(calendar_query)、统计消息量(message_stats)、搜索聊天记录和记忆(memory_search)、读写本群持久工作区文件(workspace_*)、下载/发送图片(workspace_download / workspace_send_image)、在工作区执行命令(workspace_run / job_*)、定时执行命令(schedule_job)
 - voice_chat: 用户明确要求小毛豆发语音、用语音说、发语音晚安或语音哄人
 - chat: 普通聊天、总结、开话题、润色等
 
@@ -160,11 +160,20 @@ person 优先使用明确显示名；用户说“我”时指当前触发者，�
 agent_run 输出 mode（fast 或 deep）、query（要做什么事，自然语言描述）。
 fast 适合简单查询（联网搜一下、查个节日、统计消息量等），最多 3 次工具调用；deep 适合复杂多步任务（如生成周报、写脚本并运行、管理文件或后台作业），最多 12 次工具调用。
 用户要求运行命令、读写/整理工作区文件、启动或取消后台任务、定时执行命令或脚本（例如每周自动换一批表情包）时，选 agent_run，不要归到 task_create。task_create 只用于定时发提醒文本或让模型生成一段话。
+判断优先级（很重要）：
+- 只有纯聊天、情绪、观点、接话、润色才选 chat。只要消息涉及实际动手、核实机器人自身能力或系统状态，就优先选 agent_run，而不是 chat：
+  · 让你看/查/检查/读取工作区、文件、你自己的代码/源码/配置、刚刚的更新；
+  · 问你“你能不能看到/能不能做/会不会/可以吗”，同时对象是工作区、代码、文件、命令、图片、联网等实际能力；
+  · 让你找图/发图/下载文件/把链接里的内容发到群里；
+  · 跑命令、写脚本、启动/查看/取消后台任务、定时执行脚本。
+  这些情况下不要直接回答“看不到/不能/没有权限”，要让 agent_run 调用工具实际核实后再回答。
+- 需要看工作区/多个文件、看代码、排查配置、运行脚本并核对结果、找图并下载发送等，mode 选 deep；只有一次搜索、查节日、算数或简单统计才用 fast。
+- 示例：用户说“你现在看你的工作区” → {"action":"agent_run","mode":"deep","query":"查看当前工作区有哪些文件并汇报实际结果"}；用户说“今天好累啊” → {"action":"chat"}。
 agent_run 内部自动调用工具，你只需给 query。
 只有用户明确要求“发语音 / 用语音说 / 语音晚安 / 语音哄我”时才选 voice_chat；
 普通聊天即使由聊天模型生成，也不要自动改成语音，仍然选 chat。
 所有 action 都可以可选输出 active_minutes：被叫到后你判断这次对话适合保持在场多久（分钟），没把握就留空；系统默认 10 分钟。不要为了填字段而编一个时间。
-无法确定或普通聊天时输出 {"action":"chat"}。"""
+纯聊天或确实无法判断是实际任务时输出 {"action":"chat"}；只要看起来是在要求实际执行、查看或核实，就优先 {"action":"agent_run", "mode": "deep"}。"""
 
 
 MEMORY_SYSTEM_PROMPT = """你是私人情侣群聊的聊天记录归档器。只输出 JSON，不输出 Markdown 或解释。

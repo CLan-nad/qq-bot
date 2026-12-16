@@ -118,6 +118,7 @@ class Settings:
     workspace_max_jobs: int = 2
     workspace_max_read_chars: int = 12000
     workspace_max_write_chars: int = 200000
+    workspace_max_download_bytes: int = 10 * 1024 * 1024
     workspace_max_log_chars: int = 50000
     workspace_max_schedules: int = 20
 
@@ -329,6 +330,9 @@ def load_settings() -> Settings:
         ),
         workspace_max_write_chars=max(
             1000, int(os.getenv("MAODOU_WORKSPACE_MAX_WRITE_CHARS", "200000"))
+        ),
+        workspace_max_download_bytes=max(
+            1024, int(os.getenv("MAODOU_WORKSPACE_MAX_DOWNLOAD_BYTES", "10485760"))
         ),
         workspace_max_log_chars=max(
             1000, int(os.getenv("MAODOU_WORKSPACE_MAX_LOG_CHARS", "50000"))

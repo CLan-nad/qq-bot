@@ -84,7 +84,12 @@ from .voice import (
     needs_voice_transcript,
     voice_attachments,
 )
-from .workspace import JOB_STATUS_LABELS, WorkspaceService, clip_output
+from .workspace import (
+    JOB_STATUS_LABELS,
+    WorkspaceImageReply,
+    WorkspaceService,
+    clip_output,
+)
 
 
 logger = logging.getLogger("maodou")
@@ -251,6 +256,35 @@ def _persona_max_chars(template: str) -> int:
     """确认话默认 60 字够了；但带预热任务的模板本身就是两行，按 60 截断必然丢事实、
     必然退回模板，那这次模型调用等于白花。模板有多长就给多长，再留 30 字换语气。"""
     return max(PERSONA_REPLY_MAX_CHARS, len(template) + 30)
+
+
+# 意图模型偶尔把“你能看代码/工作区吗”这类请求当普通聊天，直接回答“看不到”。
+# 这里用很保守的动作短语兜底：命中就交给 agent_run 自己调工具核实，而不是继续猜。
+_EXECUTION_REQUEST_RES = (
+    re.compile(
+        r"(?:看|查看|看一下|查|查一下|检查|读取|打开|列出|列一下)"
+        r".{0,12}(?:你的|你自己的|自己的|当前|现在的)?"
+        r"(?:工作区|代码|源码|目录|文件|项目)"
+    ),
+    re.compile(r"(?:你的|你自己的|自己的|当前)(?:工作区|代码|源码|项目)"),
+    re.compile(
+        r"(?:工作区|代码|源码|后台任务|定时任务|作业)"
+        r".{0,8}(?:看看|看一下|查一下|检查|状态|在哪|有什么)"
+    ),
+    re.compile(
+        r"(?:找|搜|搜索|下载|发)"
+        r".{0,16}(?:图片|照片|插图|图).{0,10}(?:发|到|给|群里|过来|来)"
+    ),
+    re.compile(r"(?:发|发送).{0,6}(?:图片|照片|文件)"),
+)
+
+
+def _looks_like_execution_request(text: str) -> bool:
+    content = (text or "").strip()
+    if not content:
+        return False
+    return any(pattern.search(content) for pattern in _EXECUTION_REQUEST_RES)
+
 
 # 没被 @ 时的主动关心，这几项可以在群里直接 @ 我改，优先级高于 .env。
 # (中文名, 类型, 对应的默认配置字段)
@@ -2436,6 +2470,22 @@ class MaodouClient(botpy.Client):
                         presence_context=presence,
                     )
                     intent_ms = (time.perf_counter() - intent_started) * 1000
+                    if (
+                        str(intent.get("action") or "chat") == "chat"
+                        and _looks_like_execution_request(request)
+                    ):
+                        logger.info(
+                            "promoting chat intent to agent_run: %s", request[:80]
+                        )
+                        promoted = dict(intent)
+                        promoted.update(
+                            {
+                                "action": "agent_run",
+                                "mode": "deep",
+                                "query": request,
+                            }
+                        )
+                        intent = promoted
                 action = str(intent.get("action") or "chat")
 
                 # 安静范围是 all 时，只有 social_control 能产生回复；普通聊天和
@@ -2734,6 +2784,16 @@ class MaodouClient(botpy.Client):
         if wants_voice:
             # 语音回复只发一条语音，不附文字或表情包。
             sticker = None
+        workspace_image = str(getattr(text, "workspace_image_path", "") or "")
+        if workspace_image and not wants_voice:
+            image_path = Path(workspace_image)
+            if image_path.is_file():
+                # 借用表情图的既有上传/发送/重试通道：先把正文发完，再用下一个 seq 发图。
+                sticker = Sticker(name=image_path.name[:40], path=image_path)
+            else:
+                logger.warning(
+                    "workspace image is missing, cannot attach: %s", workspace_image
+                )
         current = seq
 
         def remember_delivery() -> None:
@@ -3184,7 +3244,11 @@ class MaodouClient(botpy.Client):
             query=query,
             mode=mode,
         )
-        return result.get("text", "") or "抱歉，我没查到结果。"
+        text = result.get("text", "") or "抱歉，我没查到结果。"
+        pending_image = str(getattr(ctx, "pending_image", "") or "")
+        if pending_image:
+            return WorkspaceImageReply(text, pending_image)
+        return text
 
 
     async def _handle_intent(
