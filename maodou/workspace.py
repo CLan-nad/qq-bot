@@ -212,29 +212,38 @@ class WorkspaceService:
         if not self.enabled:
             raise WorkspaceError("工作区能力未启用（MAODOU_WORKSPACE_ENABLED）")
 
-    def write_allowed(self, requester_openid: str) -> bool:
-        if not self.enabled or self.mode != "write":
+    def access_allowed(self, requester_openid: str) -> bool:
+        if not self.enabled:
             return False
         return (
             not self.allowed_openids
             or str(requester_openid or "") in self.allowed_openids
         )
 
-    def _require_write(self, requester_openid: str) -> None:
+    def write_allowed(self, requester_openid: str) -> bool:
+        if not self.enabled or self.mode != "write":
+            return False
+        return self.access_allowed(requester_openid)
+
+    def _require_access(self, requester_openid: str) -> None:
         self._require_enabled()
+        if not self.access_allowed(requester_openid):
+            raise WorkspaceError("当前成员没有工作区权限")
+
+    def _require_write(self, requester_openid: str) -> None:
+        self._require_access(requester_openid)
         if self.mode != "write":
             raise WorkspaceError("工作区当前是只读模式，不能写入、执行命令或创建作业")
-        if self.allowed_openids and str(requester_openid or "") not in self.allowed_openids:
-            raise WorkspaceError("当前成员没有工作区写入/执行权限")
 
     def describe(self, group_openid: str, requester_openid: str) -> str:
         if not self.enabled:
             return "工作区能力未启用。"
-        permission = (
-            "当前提问者有读写、执行命令、管理后台作业的权限"
-            if self.write_allowed(requester_openid)
-            else "当前提问者只能查看工作区文件，不能写入或执行命令"
-        )
+        if not self.access_allowed(requester_openid):
+            return "工作区已启用，但当前提问者不在权限名单里，不能使用工作区工具。"
+        if self.write_allowed(requester_openid):
+            permission = "当前提问者有读写、执行命令、管理后台作业的权限"
+        else:
+            permission = "当前提问者只能查看工作区文件，不能写入或执行命令"
         if os.name == "posix" and self.exec_user:
             isolation = f"命令以独立用户 {self.exec_user} 身份运行"
         else:
@@ -326,8 +335,9 @@ class WorkspaceService:
         *,
         recursive: bool = False,
         limit: int = 200,
+        requester_openid: str = "",
     ) -> str:
-        self._require_enabled()
+        self._require_access(requester_openid)
         base = self._group_dir(group_openid)
         target = self.resolve(group_openid, path)
         if not target.exists():
@@ -395,8 +405,9 @@ class WorkspaceService:
         *,
         start_line: int = 1,
         max_lines: int = 0,
+        requester_openid: str = "",
     ) -> str:
-        self._require_enabled()
+        self._require_access(requester_openid)
         target = self.resolve(group_openid, path)
         if not target.exists():
             raise WorkspaceError(f"文件不存在：{path}")
@@ -762,8 +773,10 @@ class WorkspaceService:
             raise WorkspaceError(f"没有找到后台任务 #{job_id}")
         return job
 
-    def get_job(self, group_openid: str, job_id: int) -> WorkspaceJob:
-        self._require_enabled()
+    def get_job(
+        self, group_openid: str, job_id: int, *, requester_openid: str = ""
+    ) -> WorkspaceJob:
+        self._require_access(requester_openid)
         return self._get_job(group_openid, int(job_id))
 
     async def start_job(
@@ -884,8 +897,10 @@ class WorkspaceService:
                 logger.exception("failed to reload runtime resources after job %s", job_id)
         await self._notify_job(job_id)
 
-    def recent_jobs(self, group_openid: str, limit: int = 10) -> list[WorkspaceJob]:
-        self._require_enabled()
+    def recent_jobs(
+        self, group_openid: str, limit: int = 10, *, requester_openid: str = ""
+    ) -> list[WorkspaceJob]:
+        self._require_access(requester_openid)
         return self.store.recent_workspace_jobs(group_openid, limit)
 
     def describe_job(self, job: WorkspaceJob, *, show_command: bool = False) -> str:
@@ -906,14 +921,20 @@ class WorkspaceService:
             line += f"\n命令：{command}"
         return line
 
-    def format_job_list(self, group_openid: str, limit: int = 10) -> str:
-        jobs = self.recent_jobs(group_openid, limit=limit)
+    def format_job_list(
+        self, group_openid: str, limit: int = 10, *, requester_openid: str = ""
+    ) -> str:
+        jobs = self.recent_jobs(
+            group_openid, limit=limit, requester_openid=requester_openid
+        )
         if not jobs:
             return "这个群还没有后台任务。"
         return "\n".join(self.describe_job(job) for job in jobs)
 
-    def job_logs(self, group_openid: str, job_id: int) -> str:
-        self._require_enabled()
+    def job_logs(
+        self, group_openid: str, job_id: int, *, requester_openid: str = ""
+    ) -> str:
+        self._require_access(requester_openid)
         job = self._get_job(group_openid, int(job_id))
         lines = [self.describe_job(job, show_command=True)]
         running = self._running.get(job.id)
@@ -998,8 +1019,10 @@ class WorkspaceService:
     def describe_schedule(self, schedule: ScheduledJob) -> str:
         return self._describe_schedule(schedule)
 
-    def format_schedules(self, group_openid: str) -> str:
-        self._require_enabled()
+    def format_schedules(
+        self, group_openid: str, *, requester_openid: str = ""
+    ) -> str:
+        self._require_access(requester_openid)
         jobs = self.store.scheduled_jobs(group_openid)
         if not jobs:
             return "这个群还没有定时执行的命令作业。"

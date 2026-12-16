@@ -168,7 +168,16 @@ class WorkspaceFileTests(WorkspaceTestBase):
                 GROUP, "b.txt", "no", requester_openid="someone-else"
             )
         self.workspace.write_text(GROUP, "b.txt", "yes", requester_openid="u1")
-        self.assertIn("b.txt", self.workspace.read_text(GROUP, "b.txt"))
+        self.assertIn(
+            "b.txt",
+            self.workspace.read_text(GROUP, "b.txt", requester_openid="u1"),
+        )
+        with self.assertRaises(WorkspaceError):
+            self.workspace.read_text(
+                GROUP, "b.txt", requester_openid="someone-else"
+            )
+        with self.assertRaises(WorkspaceError):
+            self.workspace.list_files(GROUP, requester_openid="someone-else")
 
     def test_delete_non_empty_directory_requires_recursive(self) -> None:
         self.workspace.write_text(GROUP, "dir/file.txt", "x", requester_openid="u1")
@@ -465,6 +474,16 @@ class WorkspaceToolAndScheduleTests(WorkspaceTestBase):
 
     def test_tool_denial_is_returned_and_audited(self) -> None:
         self.workspace.allowed_openids = frozenset({"owner"})
+        self.workspace.write_text(
+            GROUP, "x.txt", "secret", requester_openid="owner"
+        )
+        read = asyncio.run(
+            _execute_tool(
+                "workspace_read", {"path": "x.txt"}, self._ctx("not-owner")
+            )
+        )
+        self.assertIn("没有工作区权限", read)
+        self.assertNotIn("secret", read)
         result = asyncio.run(
             _execute_tool(
                 "workspace_write",
@@ -472,7 +491,7 @@ class WorkspaceToolAndScheduleTests(WorkspaceTestBase):
                 self._ctx("not-owner"),
             )
         )
-        self.assertIn("没有工作区写入/执行权限", result)
+        self.assertIn("没有工作区权限", result)
         audit = self.store.recent_workspace_audits(GROUP)[0]
         self.assertEqual(audit.status, "error")
         self.assertIn("权限", audit.detail)

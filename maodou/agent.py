@@ -582,6 +582,7 @@ async def _execute_workspace_tool(
                 detail,
                 recursive=_bool_arg(arguments.get("recursive")),
                 limit=_optional_int(arguments.get("limit")) or 200,
+                requester_openid=requester_openid,
             )
             audit("ok")
             return clip_output(text, 3800)
@@ -593,6 +594,7 @@ async def _execute_workspace_tool(
                 detail,
                 start_line=_optional_int(arguments.get("start_line")) or 1,
                 max_lines=_optional_int(arguments.get("max_lines")) or 0,
+                requester_openid=requester_openid,
             )
             audit("ok")
             return clip_output(text, 3800)
@@ -676,9 +678,9 @@ async def _execute_workspace_tool(
             if job_id is None:
                 detail = "list"
                 audit("ok")
-                return workspace.format_job_list(group)
+                return workspace.format_job_list(group, requester_openid=requester_openid)
             detail = f"#{job_id}"
-            job = workspace.get_job(group, job_id)
+            job = workspace.get_job(group, job_id, requester_openid=requester_openid)
             audit("ok")
             return workspace.describe_job(job, show_command=True)
 
@@ -687,7 +689,7 @@ async def _execute_workspace_tool(
             if job_id is None:
                 raise WorkspaceError("job_id 必须是整数")
             detail = f"#{job_id}"
-            text = workspace.job_logs(group, job_id)
+            text = workspace.job_logs(group, job_id, requester_openid=requester_openid)
             audit("ok")
             return clip_output(text, 3900)
 
@@ -696,7 +698,9 @@ async def _execute_workspace_tool(
             if job_id is None:
                 raise WorkspaceError("job_id 必须是整数")
             detail = f"#{job_id}"
-            before = workspace.get_job(group, job_id)
+            before = workspace.get_job(
+                group, job_id, requester_openid=requester_openid
+            )
             job = await workspace.cancel_job(
                 group_openid=group,
                 job_id=job_id,
@@ -718,7 +722,7 @@ async def _execute_workspace_tool(
             if op == "list":
                 detail = "list"
                 audit("ok")
-                return workspace.format_schedules(group)
+                return workspace.format_schedules(group, requester_openid=requester_openid)
             if op == "create":
                 command = str(arguments.get("command") or "")
                 schedule_type = str(arguments.get("schedule_type") or "once")
