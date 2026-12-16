@@ -11,7 +11,13 @@ import unittest
 from types import SimpleNamespace
 
 import maodou.bot as bot_module
-from maodou.bot import ACK_TEXT, ACK_TEXT_CHAT, MaodouClient
+from maodou.bot import (
+    ACK_TEXT,
+    ACK_TEXT_CHAT,
+    MaodouClient,
+    _ack_text_for,
+    _clean_custom_ack,
+)
 
 
 def _client(ack_after_seconds: float = 0.05):
@@ -204,6 +210,48 @@ class AckTests(unittest.TestCase):
         acked = asyncio.run(client._answer_with_ack(**_args(client, message, "chat", slow)))
         self.assertFalse(acked)
         self.assertEqual(sent, [(1, "在的～")])
+
+    def test_intent_can_supply_a_task_specific_ack(self) -> None:
+        client, message, sent = _client()
+
+        async def slow():
+            await asyncio.sleep(0.2)
+            return "翻完啦，工作区是空的"
+
+        args = _args(client, message, "agent_run", slow)
+        args["intent"]["ack"] = "我去翻翻工作区～"
+        acked = asyncio.run(client._answer_with_ack(**args))
+        self.assertTrue(acked)
+        self.assertEqual(sent[0], (1, "我去翻翻工作区～"))
+        self.assertEqual(sent[1], (2, "翻完啦，工作区是空的"))
+
+    def test_ack_falls_back_by_task_and_rejects_old_generic_phrase(self) -> None:
+        workspace_ack = _ack_text_for(
+            {"action": "agent_run", "query": "查看工作区文件"},
+            "agent_run",
+            "",
+        )
+        image_ack = _ack_text_for(
+            {"action": "agent_run", "query": "找一张酷拉的图片"},
+            "agent_run",
+            "",
+        )
+        script_ack = _ack_text_for(
+            {"action": "agent_run", "query": "运行的脚本"},
+            "agent_run",
+            "",
+        )
+        self.assertEqual(len({workspace_ack, image_ack, script_ack}), 3)
+        self.assertNotIn("稍等", workspace_ack + image_ack + script_ack)
+        self.assertEqual(
+            _ack_text_for({"action": "agent_run", "ack": "稍等，我查一下～"}, "agent_run", "查一下"),
+            ACK_TEXT,
+        )
+        self.assertEqual(
+            _ack_text_for({"action": "agent_run", "ack": "我去翻翻[加油]"}, "agent_run", "查一下"),
+            ACK_TEXT,
+        )
+        self.assertEqual(_clean_custom_ack("x" * 40), "")
 
 
 if __name__ == "__main__":

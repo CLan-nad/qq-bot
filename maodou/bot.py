@@ -298,13 +298,58 @@ GROUP_PREFS: dict[str, tuple[str, str, str]] = {
 RATE_LIMIT_CODE = "40034"
 # 同一条 msg_id 下 msg_seq 重复时报这个码，意思是「这个槽已经被占了」。
 DEDUP_CODE = "40054005"
-ACK_TEXT = "稍等，我查一下～"
+ACK_TEXT = "我去查查看～"
 ACK_TEXT_CHAT = "我想想～"
 ACK_TEXT_IMAGE = "我看看图～"
 ACK_TEXT_IMAGES = "我一张张看～"
 ACK_TEXT_VOICE = "我听听～"
 ACK_TEXT_VOICE_IMAGES = "我看看图、听听语音～"
 FALLBACK_TEXT = "小毛豆刚刚走神了，稍后再 @ 我一次试试。"
+ACK_CUSTOM_MAX_CHARS = 30
+# 没有模型自定义 ack 时的兜底：按任务类型给一句短垫场话，不再所有任务都用同一句。
+_AGENT_ACK_HINTS = (
+    (("工作区", "文件", "目录", "代码", "源码"), ("我去翻翻看～", "我瞧瞧去～")),
+    (("图片", "照片", "配图", "找图", "图库"), ("我去给你找图～", "我去翻翻图～")),
+    (("搜索", "搜一下", "查一下", "查一查", "网页", "资料"), (ACK_TEXT,)),
+    (("运行", "执行", "脚本", "命令", "程序"), ("我这就跑一下～", "我去试一试～")),
+)
+_AGENT_ACK_FALLBACKS = (ACK_TEXT, "我试试看～", "我去看看～", "让我捣鼓一下～")
+
+
+def _clean_custom_ack(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = " ".join(value.split()).strip().strip("\"'“”")
+    if not text or len(text) > ACK_CUSTOM_MAX_CHARS:
+        return ""
+    if text in {"稍等，我查一下～", "稍等，我查一下", "稍等一下～", "稍等～"}:
+        return ""
+    if any(char in text for char in "[]【】\n\r") or "http://" in text or "https://" in text:
+        return ""
+    return text
+
+
+def _ack_choice(options: tuple[str, ...], seed_text: str) -> str:
+    if len(options) == 1:
+        return options[0]
+    return options[sum(ord(char) for char in seed_text) % len(options)]
+
+
+def _ack_text_for(intent: dict, action: str, request: str) -> str:
+    """优先用意图模型按当下任务写的垫场话，再按任务类型挑自然兜底。"""
+    custom = _clean_custom_ack(intent.get("ack") if isinstance(intent, dict) else "")
+    if custom:
+        return custom
+    if action in {"chat", "voice_chat"}:
+        return ACK_TEXT_CHAT
+    if action != "agent_run":
+        return ACK_TEXT
+    query = str(intent.get("query") or "") if isinstance(intent, dict) else ""
+    content = (request or "") + " " + query
+    for words, options in _AGENT_ACK_HINTS:
+        if any(word in content for word in words):
+            return _ack_choice(options, content)
+    return _ack_choice(_AGENT_ACK_FALLBACKS, content or "agent_run")
 
 # 只 @ 一下不说话，不是「用户漏说了什么」，而是「叫一声，接着说」。
 # 空请求不伪造占位文本、也不进意图解析：直接按 chat 接住【当前话题】。
@@ -3095,13 +3140,10 @@ class MaodouClient(botpy.Client):
             done, _pending = await asyncio.wait({task}, timeout=timeout)
             if not done:
                 # ack 只是垫场：发不出去就别重试也别兜底，把 seq=1 让给正文。
+                ack_text = _ack_text_for(intent, action, request)
                 acked = await self._send_reply(
                     message,
-                    (
-                        ACK_TEXT_CHAT
-                        if action in {"chat", "voice_chat"}
-                        else ACK_TEXT
-                    ),
+                    ack_text,
                     1,
                     f"{source}:ACK",
                     attempts=1,
